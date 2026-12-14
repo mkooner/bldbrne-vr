@@ -19,8 +19,12 @@ foreach(language C CXX)
     string(APPEND CMAKE_${language}_FLAGS_INIT
         " --gcc-install-dir=${bbvr_gcc} -ffile-prefix-map=${BBVR_LINUX_SYSROOT}=")
 endforeach()
+# Kept to itself (--exclude-libs): a program here also loads graphics drivers and VR runtimes, which
+# bring the system's C++ library. Parts of one answering for the other crashed the launcher as it met
+# the headset (std::ostream found the other one's locale numbers).
 foreach(kind EXE SHARED MODULE)
-    string(APPEND CMAKE_${kind}_LINKER_FLAGS_INIT " -fuse-ld=lld -static-libstdc++ -static-libgcc")
+    string(APPEND CMAKE_${kind}_LINKER_FLAGS_INIT
+        " -fuse-ld=lld -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL")
 endforeach()
 set(CMAKE_FIND_ROOT_PATH "${BBVR_LINUX_SYSROOT}")
 set(CMAKE_LIBRARY_ARCHITECTURE x86_64-linux-gnu)
