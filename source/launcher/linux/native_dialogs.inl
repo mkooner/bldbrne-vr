@@ -20,6 +20,17 @@
     void Answer(Json value) {
         if(const auto* d=Current("dialog")) Send("dialog",{{"id",d->at("id")},{"answer",std::move(value)}});
     }
+    // suffixes: ".zip;.7z"
+    static bool HasSuffix(const std::string& name, const std::string& suffixes) {
+        for(size_t at=0; at<suffixes.size();) {
+            const auto end=std::min(suffixes.find(';',at),suffixes.size());
+            const auto suffix=suffixes.substr(at,end-at);
+            if(!suffix.empty() && name.size()>=suffix.size() &&
+                    strcasecmp(name.c_str()+name.size()-suffix.size(),suffix.c_str())==0) return true;
+            at=end+1;
+        }
+        return false;
+    }
     void Browse(const fs::path& folder, const std::string& suffix) {
         std::error_code error;
         std::vector<std::string> folders, files;
@@ -29,8 +40,7 @@
             try { (void)Json(name).dump(); } catch(const Json::exception&) { continue; } // not text
             std::error_code unreadable;
             if(it->is_directory(unreadable)) folders.push_back(name);
-            else if(!suffix.empty() && name.size()>=suffix.size() &&
-                    strcasecmp(name.c_str()+name.size()-suffix.size(),suffix.c_str())==0) files.push_back(name);
+            else if(HasSuffix(name,suffix)) files.push_back(name);
         }
         if(error) {
             browser.problem="Could not open "+folder.string()+": "+error.message();

@@ -58,7 +58,8 @@ keys, values = b"APP_VER\0TITLE_ID\0", b"01.09\0CUSA03173\0"
     + struct.pack("<HHIII", 8, 0x204, 10, 10, 6) + keys + values)
 (work / "games/locked").mkdir()
 (work / "games/locked").chmod(0)
-(work / "games/mod.zip").write_bytes(b"")
+for name in ("mod.zip", "mod.7Z", "not a mod.txt"):
+    (work / "games" / name).write_bytes(b"")
 os.environ.update(XDG_DATA_HOME=str(work / "data"), CHECK_WORK=str(work), MOCKXR_DUMP_DIR=str(work / "xr"),
                   MOCKXR_STATIC="1", XR_RUNTIME_JSON=str(work / "xr/runtime.json"), HOME=str(work / "games"))
 data = work / "data/Bldbrne-VR"
@@ -215,6 +216,14 @@ def drive(root):
     picture("locked")
     script("button_b 0.1")
     expect("B cancels the folder browser", until(lambda: results.get("locked") == ""))
+
+    # ---- choose a mod
+    post(lambda: pages.dispatch("mod", dict(action="import")))
+    expect("ZIP and 7z mods can be chosen", until(lambda: ask.active) and ask.state()["suffix"] == ".zip;.7z")
+    settle(.4)
+    picture("mods")
+    on_tk(ask.cancel)
+    until(lambda: not ask.active)
 
     # ---- point and click
     scale, height = pages.ui_scale, on_tk(pages.frame.winfo_height)

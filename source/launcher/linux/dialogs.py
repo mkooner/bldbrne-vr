@@ -76,9 +76,12 @@ class Dialogs:
                          suffix="", look_for=look_for) or ""
 
     def askopenfilename(self, title="", filetypes=(), parent=None, start=""):
-        name, pattern = filetypes[0] if filetypes else ("file", "*")
+        name, patterns = filetypes[0] if filetypes else ("file", "*")
+        patterns = (patterns,) if isinstance(patterns, str) else patterns
+        # The browser ignores upper and lower case: "*.zip", "*.ZIP" and "*.7z" are ".zip;.7z".
+        suffixes = dict.fromkeys(pattern.removeprefix("*").lower() for pattern in patterns)
         return self._ask("file", title or f"Choose a file: {name}", start=self._start(start),
-                         suffix=pattern.removeprefix("*"), look_for="") or ""
+                         suffix=";".join(suffixes), look_for="") or ""
 
     @staticmethod
     def _start(path):
