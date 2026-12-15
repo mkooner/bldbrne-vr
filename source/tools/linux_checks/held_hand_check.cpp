@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
-// A hand's speed while the cameras do not see it (platform/linux/held_hand.h).
+// A hand's speed while the cameras do not see it (core/vr/held_hand.h).
 #include "check.h"
-#include "platform/linux/held_hand.h"
+#include "core/vr/held_hand.h"
 int main() {
-    using Linux::HeldHand;
+    using VR::HeldHand;
     constexpr std::int64_t Frame = 11'111'111;
     std::array<float, 3> v{};
     HeldHand hand;

@@ -1212,6 +1212,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/cinematic_state.h
          src/core/vr/combat_channel.cpp
          src/core/vr/combat_channel.h
+         src/core/vr/held_hand.h
          src/core/vr/evasion.h
          src/core/vr/head_room.h
          src/core/vr/gfx_tile.h
@@ -2008,6 +2009,19 @@ if (BBVR_NO_LOGS)
     target_compile_definitions(shadps4 PRIVATE BBVR_NO_LOGS)
 endif()
 
+# core/vr/held_hand.h: a hand the runtime still shows but marks untracked and without a velocity
+# gets its speed from its positions, for up to a second. Always on Linux (Monado's PS VR2
+# controllers); on by choice elsewhere.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(BBVR_HELD_HAND_DEFAULT ON)
+else()
+    set(BBVR_HELD_HAND_DEFAULT OFF)
+endif()
+option(BBVR_HELD_HAND "Take a hand's speed from its positions while the runtime gives none" ${BBVR_HELD_HAND_DEFAULT})
+if (BBVR_HELD_HAND OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(shadps4 PRIVATE BBVR_HELD_HAND=1)
+endif()
+
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     # Optional due to https://github.com/shadps4-emu/shadPS4/issues/1704
     if (ENABLE_USERFAULTFD)
@@ -2021,7 +2035,6 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
         src/platform/linux/card_memory.h
         src/platform/linux/core_layout.h
         src/platform/linux/free_regions.h
-        src/platform/linux/held_hand.h
         src/platform/linux/shader_cache_lock.h
         src/platform/linux/speculative_read.h
         src/platform/linux/thread.h

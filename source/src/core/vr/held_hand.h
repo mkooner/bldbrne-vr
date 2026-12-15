@@ -5,8 +5,9 @@
 #include <cmath>
 #include <cstdint>
 
-namespace Linux {
-// The speed of a hand whose runtime still shows it moving but no longer says how fast. Monado's
+namespace VR {
+// The speed of a hand whose runtime still shows it moving but no longer says how fast (on when
+// BBVR_HELD_HAND is: always on Linux, by choice elsewhere). Monado's
 // PS VR2 controllers do so once the headset's cameras have not seen them for 150 ms: their position
 // goes on from the motion sensors, marked as not tracked, and the velocity is zero and invalid. A
 // fast swing is easily that long unseen, and swings are judged by the velocity: the weapon swung and
@@ -69,4 +70,4 @@ private:
     std::int64_t seen{};
     bool have{}, seen_once{}, holding{};
 };
-} // namespace Linux
+} // namespace VR
