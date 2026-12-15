@@ -20,6 +20,7 @@
 #include "core/vr/headset_panels.h"
 #include "core/vr/mirror_world.h"
 #include "core/vr/soft_save_paths.h"
+#include "windows_headset_panel.h" // optional (BBVR_HEADSET_PANEL)
 #include <mutex>
 #include "resource.h"
 #include <Velopack.hpp>
@@ -148,6 +149,13 @@ static float scale = 1;
 static float font_scale = 1;
 static float S(float v) {
     return v * scale;
+}
+static bool HeadsetPanelActive() {
+#if BBVR_HEADSET_PANEL
+    return WindowsHeadsetPanel::Active();
+#else
+    return false;
+#endif
 }
 static void Require(HRESULT r, const char *message) {
     if (FAILED(r))
@@ -1144,6 +1152,9 @@ struct App {
         LaunchGame(profile, bypass_mods);
     }
     void LaunchGame(const Profile& launch_profile, bool bypass_mods) {
+#if BBVR_HEADSET_PANEL
+        WindowsHeadsetPanel::Release();
+#endif
         dlc_checked = false; // Refresh the picker/status even if a removed DLC folder aborts launch.
         auto plan = Prepare(launch_profile, paths, launch_profile.SelectedStereo(ReadSystem()), bypass_mods);
         Reload();
@@ -1402,6 +1413,9 @@ struct App {
     }
     void DetectBenchmarkHeadset() {
         if(Working() || running) return;
+#if BBVR_HEADSET_PANEL
+        WindowsHeadsetPanel::Release();
+#endif
         benchmark_headset.reset();
         headset_error.clear();
         const auto runtime=RuntimePath();
@@ -1510,6 +1524,9 @@ struct App {
             benchmark_cancel=false; benchmark_report.reset();
             {std::lock_guard lock(benchmark_mutex);benchmark_log.clear();benchmark_run_start.reset();benchmark_log_start=std::chrono::steady_clock::now();}
             LogBenchmark("Checking headset settings...");
+#if BBVR_HEADSET_PANEL
+            WindowsHeadsetPanel::Release();
+#endif
             benchmark_task=std::async(std::launch::async,[this,request]() mutable {
                 try {
                     const auto current=Benchmark::ScanHeadset(Path(request.profile.runtime),&benchmark_cancel);
@@ -1554,6 +1571,9 @@ struct App {
                 PendingBenchmarkApply pending{c,hardware.at("target_hz").get<int>(),ini,Read(paths.Profile()),
                                               report.folder,profile};
                 benchmark_cancel=false;
+#if BBVR_HEADSET_PANEL
+                WindowsHeadsetPanel::Release();
+#endif
                 benchmark_apply_task=std::async(std::launch::async,[this,runtime,game,hardware] {
                     const auto current_system=ReadSystem();
                     if(FileSha256(runtime)!=hardware.at("runtime_sha256").get<std::string>() ||
@@ -2056,6 +2076,10 @@ struct App {
         const ImVec2 utility_button{S(142),S(30)};
         const auto utility_face = HunterTheme::ButtonFace::Utility;
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{S(10),S(10)});
+#if BBVR_HEADSET_PANEL
+        ImGui::SetCursorPos({utility_inset, size.y - S(254 + 70)});
+        WindowsHeadsetPanel::Checkbox(paths.root, !running && !Busy());
+#endif
         ImGui::SetCursorPos({utility_inset, size.y - S(254)});
         ImGui::PushFont(brand_font);
         if (Button("Desktop shortcut", utility_button,utility_face))
@@ -2475,6 +2499,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         App app((preview || idle_smoke) ? Paths{preview_dir / "data"} : Paths::Default(),
                 preview || idle_smoke);
+#if BBVR_HEADSET_PANEL
+        if (!preview && !idle_smoke)
+            WindowsHeadsetPanel::Load(app.paths.root);
+#endif
         // Offline visual review only; never reads or modifies the player's real profile.
         const bool theme_preview = preview && GetEnvironmentVariableW(L"BBVR_PREVIEW_THEME", nullptr, 0)>0;
         wchar_t preview_pointer[16]{};
@@ -2555,6 +2583,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             const bool waiting_for_tooltip = HunterTheme::tooltip_pending && !IsIconic(window_handle);
             if (!preview) {
                 DWORD wait_ms = repaint > 0 ? 16 : waiting_for_tooltip ? 24 : app.Working() ? 100 : 1000;
+#if BBVR_HEADSET_PANEL
+                WindowsHeadsetPanel::Follow(!app.running && !app.Busy() && !app.pending_game_launch);
+                if (WindowsHeadsetPanel::Active()) // the headset wants a picture whatever the window does
+                    wait_ms = std::min<DWORD>(wait_ms, 11);
+#endif
                 if (app.password_copied_until) {
                     const auto left = std::chrono::ceil<std::chrono::milliseconds>(
                         *app.password_copied_until - std::chrono::steady_clock::now());
@@ -2580,7 +2613,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 if (app.Working())
                     repaint = 1;
             }
-            if (!preview && (IsIconic(window_handle) ||
+            if (!preview && !HeadsetPanelActive() && (IsIconic(window_handle) ||
                 (repaint == 0 && !io.WantTextInput && !HunterTheme::tooltip_pending)))
                 continue;
             if (resize_width && resize_height) {
@@ -2606,6 +2639,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         std::wstring_view(preview_pointer)==L"pressed");
                 }
             }
+#if BBVR_HEADSET_PANEL
+            WindowsHeadsetPanel::Pointer(io);
+#endif
             ImGui::NewFrame();
             HunterTheme::BeginTooltipFrame();
             app.Draw();
@@ -2616,6 +2652,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             context->OMSetRenderTargets(1, &rt, nullptr);
             context->ClearRenderTargetView(rt, clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+#if BBVR_HEADSET_PANEL
+            WindowsHeadsetPanel::Publish(device.Get(), context.Get(), swapchain.Get());
+#endif
             if (preview && !theme_preview && !settings_preview &&
                 preview_step == 2 && preview_frames % 4 == 1) {
                 Capture(preview_dir / "update-available.png");
