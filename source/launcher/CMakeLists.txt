@@ -78,8 +78,30 @@ target_link_libraries(BloodborneVR PRIVATE launcher_core launcher_ui
     "${VELOPACK_SDK}/lib-static/velopack_libc_win_x64_msvc.lib"
     psapi d3d11 dxgi d3dcompiler dwmapi windowscodecs comdlg32
     bcrypt crypt32 ws2_32 userenv ntdll secur32 netapi32 rpcrt4 version winhttp wintrust shlwapi)
+# Optional: the launcher on a panel in the headset while no game runs, as on Linux
+# (windows_headset_panel.h, linux/headset_panel.cpp). Needs the Vulkan SDK's vulkan-1.lib to build;
+# vulkan-1.dll comes with every graphics driver.
+option(BBVR_HEADSET_PANEL "Show the launcher in the headset (Vulkan and OpenXR)" OFF)
+if(BBVR_HEADSET_PANEL)
+    find_package(Vulkan REQUIRED)
+    if(NOT TARGET OpenXR::openxr_loader)
+        set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+        set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${REPO}/externals/openxr" openxr EXCLUDE_FROM_ALL)
+    endif()
+    add_library(bbvr_headset_panel STATIC linux/headset_panel.cpp)
+    target_compile_features(bbvr_headset_panel PUBLIC cxx_std_20)
+    target_include_directories(bbvr_headset_panel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+        PRIVATE "${REPO}/externals/vulkan-headers/include")
+    target_link_libraries(bbvr_headset_panel PRIVATE OpenXR::openxr_loader Vulkan::Vulkan)
+    target_compile_definitions(BloodborneVR PRIVATE BBVR_HEADSET_PANEL=1)
+    target_link_libraries(BloodborneVR PRIVATE bbvr_headset_panel)
+endif()
 if(MSVC)
-    foreach(target launcher_core launcher_ui BloodborneVR)
+    foreach(target launcher_core launcher_ui BloodborneVR bbvr_headset_panel)
+        if(NOT TARGET ${target})
+            continue()
+        endif()
         target_compile_options(${target} PRIVATE /utf-8 /EHsc)
     endforeach()
     target_link_options(BloodborneVR PRIVATE /OPT:REF /OPT:ICF)
