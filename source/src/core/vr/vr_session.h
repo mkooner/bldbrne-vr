@@ -374,7 +374,7 @@ struct Settings {
     // camera draws fov_margin_deg of spare view round the eyes for it (no tight frustum: about
     // -5% fps, ~20% fewer pixels per degree at the same resolution) and the camera updates take
     // the stick's exact turn (StickTurnBetween). 0 = as before 2026-12-15.
-    bool stick_turn_instant{true};
+    bool stick_turn_instant{false};
     // late_warp_edge_blend (with late_warp): at a depth edge of the game frame the late warp takes
     // the nearest texel (no smearing across silhouettes), which flips by a whole texel as the view
     // slides over the frame every refresh (the late warp's own crawl on fine detail: trees,
