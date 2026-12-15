@@ -198,6 +198,7 @@
 #include "video_core/renderer_vulkan/vr_eye_upscale.h"
 #include "video_core/renderer_vulkan/vr_eye_cant.h"
 #include "video_core/renderer_vulkan/vr_late_warp.h"
+#include "video_core/renderer_vulkan/vr_black_probe.h"
 #include "video_core/renderer_vulkan/vr_mirror_xr.h"
 #include "video_core/renderer_vulkan/vr_overlay.h"
 #include "video_core/renderer_vulkan/vr_ui_compose.h"
@@ -23328,6 +23329,7 @@ struct OpenXRPresenter::Impl {
         if (!ready || !tag.valid || !StereoCopyEnabled() || !accepting_frames.load()) {
             return false;
         }
+        VrBlackProbe::Collect(); // vr_black_probe.h (diagnostic; off by default)
         // canted_eyes: each eye turned into its own view on the way into the headset (the turned
         // eyes go without depth: it is the parallel eyes'). Not while the late warp shows these
         // eyes (it turns its own every refresh; this pair is then only its fallback, parallel).
@@ -23548,6 +23550,14 @@ struct OpenXRPresenter::Impl {
                 };
                 cmdbuf.copyImage(eyes.image[i], vk::ImageLayout::eTransferSrcOptimal,
                                  xr_images[i], vk::ImageLayout::eTransferDstOptimal, region);
+                // vr_black_probe.h stage 3: the eye exactly as it went into the headset's image.
+                if (VrBlackProbe::Enabled()) {
+                    VrBlackProbe::Sample(instance.GetDevice(), instance.GetAllocator(), cmdbuf,
+                                         eyes.image[i], vk::ImageLayout::eTransferSrcOptimal,
+                                         eyes.image_format, eyes.extent[i], 1,
+                                         VrBlackProbe::Stage::HeadsetEye, record.s1_render_drop,
+                                         record.id);
+                }
                 frame.projections[i] = {fov,
                                         {{0, 0},
                                          {static_cast<s32>(eyes.extent[i].width),

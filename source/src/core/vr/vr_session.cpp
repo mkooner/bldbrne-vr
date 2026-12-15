@@ -808,6 +808,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         }
     } else if (key == "late_warp") {
         s.late_warp = std::clamp(static_cast<s32>(f()), 0, 1);
+    } else if (key == "black_probe") {
+        s.black_probe = value == "1" || value == "true";
     } else if (key == "stick_turn_instant") {
         s.stick_turn_instant = value == "1" || value == "true";
     } else if (key == "late_warp_motion") {

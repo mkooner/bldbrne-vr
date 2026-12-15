@@ -375,6 +375,9 @@ struct Settings {
     // -5% fps, ~20% fewer pixels per degree at the same resolution) and the camera updates take
     // the stick's exact turn (StickTurnBetween). 0 = as before 2026-12-15.
     bool stick_turn_instant{false};
+    // black_probe (renderer_vulkan/vr_black_probe.h, a diagnostic): log/black-probe.txt records
+    // headset images whose bottom half is black, by stage. 0 by default (nothing recorded).
+    bool black_probe{false};
     // late_warp_edge_blend (with late_warp): at a depth edge of the game frame the late warp takes
     // the nearest texel (no smearing across silhouettes), which flips by a whole texel as the view
     // slides over the frame every refresh (the late warp's own crawl on fine detail: trees,

@@ -1699,6 +1699,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vr_ui_compose.h
                src/video_core/renderer_vulkan/vr_ui_geometry.h
                src/video_core/renderer_vulkan/vr_ui_layer.cpp
+               src/video_core/renderer_vulkan/vr_black_probe.cpp
+               src/video_core/renderer_vulkan/vr_black_probe.h
                src/video_core/renderer_vulkan/vr_ui_layer.h
                src/video_core/renderer_vulkan/vk_rasterizer_vr.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_moon.cpp

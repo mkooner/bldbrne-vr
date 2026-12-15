@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vr_ui_layer.h"
+#include "video_core/renderer_vulkan/vr_black_probe.h"
 #include "video_core/renderer_vulkan/vr_ui_snapshot.h"
 
 #include <vk_mem_alloc.h>
@@ -836,6 +837,11 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
         vk::AccessFlagBits2::eTransferWrite);
     auto copy_layers = ColorLayers;
     copy_layers.layerCount = layers;
+    // vr_black_probe.h stage 1: X as the copy below reads it (diagnostic; off by default).
+    if (VrBlackProbe::Enabled()) {
+        VrBlackProbe::Sample(device, allocator, cmdbuf.Raw("black_probe"), x, layout, x_format,
+                             x_extent, layers, VrBlackProbe::Stage::CaptureSource, drop, 0);
+    }
     const vk::ImageCopy region{
         .srcSubresource = copy_layers,
         .srcOffset = {},
@@ -858,12 +864,29 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
     } else {
         cmdbuf.copyImage(x, layout, scene.image, vk::ImageLayout::eTransferDstOptimal, region);
     }
-    ImageBarrier(cmdbuf, scene.image, vk::ImageLayout::eTransferDstOptimal,
-                 vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
-                 vk::AccessFlagBits2::eTransferWrite,
-                 vk::PipelineStageFlagBits2::eComputeShader |
-                     vk::PipelineStageFlagBits2::eFragmentShader,
-                 vk::AccessFlagBits2::eShaderSampledRead);
+    if (VrBlackProbe::Enabled()) {
+        // vr_black_probe.h stage 2: the copy, read as a transfer source, then on as before.
+        ImageBarrier(cmdbuf, scene.image, vk::ImageLayout::eTransferDstOptimal,
+                     vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eTransfer,
+                     vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eTransfer,
+                     vk::AccessFlagBits2::eTransferRead);
+        VrBlackProbe::Sample(device, allocator, cmdbuf.Raw("black_probe"), scene.image,
+                             vk::ImageLayout::eTransferSrcOptimal, x_format, x_extent, layers,
+                             VrBlackProbe::Stage::SceneCopy, drop, 0);
+        ImageBarrier(cmdbuf, scene.image, vk::ImageLayout::eTransferSrcOptimal,
+                     vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
+                     vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                     vk::PipelineStageFlagBits2::eComputeShader |
+                         vk::PipelineStageFlagBits2::eFragmentShader,
+                     vk::AccessFlagBits2::eShaderSampledRead);
+    } else {
+        ImageBarrier(cmdbuf, scene.image, vk::ImageLayout::eTransferDstOptimal,
+                     vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
+                     vk::AccessFlagBits2::eTransferWrite,
+                     vk::PipelineStageFlagBits2::eComputeShader |
+                         vk::PipelineStageFlagBits2::eFragmentShader,
+                     vk::AccessFlagBits2::eShaderSampledRead);
+    }
     scene_valid = true;
     return true;
 }
