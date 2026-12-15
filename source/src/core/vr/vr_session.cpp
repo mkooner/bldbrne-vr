@@ -182,6 +182,10 @@ struct State {
     std::atomic<float> smooth_rate{0.0f};
     std::atomic<s64> smooth_rate_ns{0};
     std::atomic<s64> smooth_from_ns{0};
+    // StickTurnBetween: the rates SetSmoothTurnRate published (one per XR frame), newest last.
+    std::mutex rate_mutex;
+    std::array<std::pair<s64, float>, 64> rate_history{};
+    u32 rate_next{0};
 
     // Game thread.
     bool driving{false};
@@ -598,7 +602,7 @@ float ComputeVfov(const HeadState& head, float aspect, float bias = 0.0f) {
     }();
     static const bool native_asymmetric = std::getenv("VR_NATIVE_STEREO") != nullptr &&
                                           std::getenv("VR_NATIVE_ASYMMETRIC") != nullptr;
-    if (located && native_asymmetric && s.late_warp == 0 &&
+    if (located && native_asymmetric && s.late_warp == 0 && !s.stick_turn_instant &&
         (tight_env || FastRender::On(FastRender::TightNativeFrustum))) {
         return 2.0f * cover(1.0f * DegToRad);
     }
@@ -804,6 +808,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         }
     } else if (key == "late_warp") {
         s.late_warp = std::clamp(static_cast<s32>(f()), 0, 1);
+    } else if (key == "stick_turn_instant") {
+        s.stick_turn_instant = value == "1" || value == "true";
     } else if (key == "late_warp_motion") {
         s.late_warp_motion = value == "1" || value == "true";
     } else if (key == "late_warp_fetch_once") {
@@ -2184,6 +2190,10 @@ void LoadSettings() {
                    "your walking\n# and turning in the game (your own body stays put); 0 = head "
                    "motion only\n"
                 << "late_warp_motion=" << (d.late_warp_motion ? 1 : 0) << "\n"
+                << "# 1 = native stereo: smooth stick turns start and stop at once, like head "
+                   "turns (a wider\n# render: about 5% fewer fps, a softer picture); 0 = they "
+                   "trail the stick by the game's frames\n"
+                << "stick_turn_instant=" << (d.stick_turn_instant ? 1 : 0) << "\n"
                 << "# with late_warp: depth edges that move apart by less than this many pixels "
                    "between the\n# game frame and your view are blended, not stepped (less edge "
                    "crawl); 0 = off\n"
@@ -4375,15 +4385,66 @@ std::array<float, 2> MonocularShift(const Quat& head) {
 float TakeSmoothTurn(s64 now) {
     auto& st = S();
     const s64 from = st.smooth_from_ns.exchange(now);
-    const float turn = SmoothTurn::Step(st.smooth_rate.load(std::memory_order_relaxed),
-                                        st.smooth_rate_ns.load(std::memory_order_acquire), from, now);
-    return GameOwnsCamera() ? 0.0f : turn;
+    if (GameOwnsCamera()) {
+        return 0.0f;
+    }
+    // stick_turn_instant: the stick's exact turn over the update's time (each XR frame's rate
+    // for its own part of it), so a frame's heading is exactly the stick's up to its take and
+    // NativeTurnFollow adds exactly the rest (the step below takes the newest rate for all of
+    // it: up to a refresh's turn off at a start or a stop).
+    if (GetSettings().stick_turn_instant && from > 0 && now > from) {
+        const float exact = StickTurnBetween(std::max(from, now - SmoothTurn::MaxStepNs), now);
+        if (!std::isnan(exact)) {
+            return exact;
+        }
+    }
+    return SmoothTurn::Step(st.smooth_rate.load(std::memory_order_relaxed),
+                            st.smooth_rate_ns.load(std::memory_order_acquire), from, now);
 }
 
 void SetSmoothTurnRate(float radians_per_second) {
     auto& st = S();
+    const s64 now = NowNs();
     st.smooth_rate.store(radians_per_second, std::memory_order_relaxed);
-    st.smooth_rate_ns.store(NowNs(), std::memory_order_release);
+    st.smooth_rate_ns.store(now, std::memory_order_release);
+    std::scoped_lock lk{st.rate_mutex};
+    st.rate_history[st.rate_next++ % st.rate_history.size()] = {now, radians_per_second};
+}
+
+s64 LastStickRateNs() {
+    return S().smooth_rate_ns.load(std::memory_order_acquire);
+}
+
+float StickTurnBetween(s64 from_ns, s64 to_ns) {
+    auto& st = S();
+    if (GameOwnsCamera() || from_ns <= 0) {
+        return NAN;
+    }
+    if (to_ns <= from_ns) {
+        return 0.0f;
+    }
+    std::scoped_lock lk{st.rate_mutex};
+    const u32 n = std::min<u32>(st.rate_next, static_cast<u32>(st.rate_history.size()));
+    if (n == 0) {
+        return NAN;
+    }
+    const auto at = [&](u32 i) { // i-th oldest
+        return st.rate_history[(st.rate_next - n + i) % st.rate_history.size()];
+    };
+    if (at(0).first > from_ns) {
+        return NAN; // older than the history
+    }
+    double turn = 0.0;
+    for (u32 i = 0; i < n; ++i) {
+        const auto [t, rate] = at(i);
+        // Each rate holds until the next one, the newest while fresh (as SmoothTurn::Step).
+        const s64 end = i + 1 < n ? at(i + 1).first : t + SmoothTurn::StaleNs;
+        const s64 a = std::max(t, from_ns), b = std::min(end, to_ns);
+        if (b > a) {
+            turn += static_cast<double>(rate) * static_cast<double>(b - a) * 1e-9;
+        }
+    }
+    return static_cast<float>(turn);
 }
 
 float ClaimTurnForArms(bool claim) {
@@ -5704,6 +5765,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         }
         record.turn_serial = st.turn_serial;
         record.base_yaw = st.base_yaw;
+        record.turn_taken_ns = st.smooth_from_ns.load();
         record.world_scale = s.world_scale;
         st.current_vfov.store(vfov, std::memory_order_relaxed);
     } else {

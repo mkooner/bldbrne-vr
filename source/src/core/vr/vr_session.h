@@ -82,6 +82,9 @@ struct HeadState {
 // Orientation the game camera was driven with for one camera update.
 struct CameraRecord {
     u64 id{};
+    // When this update's heading took the smooth turn up to (its last TakeSmoothTurn; 0 = none):
+    // the stick's turn after it is not in the frame (StickTurnBetween).
+    s64 turn_taken_ns{0};
     bool driven{false};   // true when the camera was driven by the headset
     u8 s1_render_drop{};  // draw copy only: percentage removed from each input dimension
     u8 s1_previous_drop{}; // draw copy only: the last flip's s1_render_drop (what the game's
@@ -365,6 +368,13 @@ struct Settings {
     // hunter's own body (arms, weapons, legs) staying put; none across snap turns, camera changes,
     // teleports, recenters, menus and cinematics, never past one frame. 0 = head motion only.
     bool late_warp_motion{true};
+    // stick_turn_instant (native stereo): smooth stick turns start and stop at once, like head
+    // turns. Each native frame goes up turned by the stick's turn since its camera update
+    // (OpenXRPresenter::NativeTurnFollow; the game's frames trail the stick by ~60 ms), the
+    // camera draws fov_margin_deg of spare view round the eyes for it (no tight frustum: about
+    // -5% fps, ~20% fewer pixels per degree at the same resolution) and the camera updates take
+    // the stick's exact turn (StickTurnBetween). 0 = as before 2026-12-15.
+    bool stick_turn_instant{true};
     // late_warp_edge_blend (with late_warp): at a depth edge of the game frame the late warp takes
     // the nearest texel (no smearing across silhouettes), which flips by a whole texel as the view
     // slides over the frame every refresh (the late warp's own crawl on fine detail: trees,
@@ -1883,6 +1893,13 @@ void AddTurn(float radians); // + = turn right
 // last (core/vr/smooth_turn.h), so every game frame gets its share whatever the phase between the
 // XR frames and the game's (queued per XR frame, updates alternated 0 and two frames' turn).
 void SetSmoothTurnRate(float radians_per_second);
+// The smooth turn's stick turn (radians, + = right) from `from_ns` to `to_ns` (steady clock; a
+// time after the last published rate continues it while it is fresh, SmoothTurn::StaleNs), from
+// the rates published by SetSmoothTurnRate over the last ~0.7 s. NaN: not known (the game owns
+// the camera, no history back to `from_ns`).
+[[nodiscard]] float StickTurnBetween(s64 from_ns, s64 to_ns);
+// When SetSmoothTurnRate last published (steady clock; 0 = never).
+[[nodiscard]] s64 LastStickRateNs();
 // The arms' pose copy (core/vr/bloodborne_body.cpp Gather), before this game frame's camera
 // update: the turn queued so far is claimed for this frame (`claim`; a stereo pair's second eye
 // takes no new one), and the camera update applies exactly the claimed turn, so the arms are

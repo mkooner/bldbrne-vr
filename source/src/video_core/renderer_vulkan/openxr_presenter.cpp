@@ -24727,19 +24727,57 @@ struct OpenXRPresenter::Impl {
         VR::CameraRecord rec{};
         VrLate::Motion m{};
         const bool have = VR::GetRecord(content[0].source.record, rec) && rec.has_render_position;
-        const bool moved = have && LateMotion(fs, rec, m);
+        const bool path = have && LateMotion(fs, rec, m);
+        const float path_yaw = path ? m.yaw : 0.0f;
+        // The stick's own turn: the frame's heading holds the smooth turn up to its update's take
+        // (turn_taken_ns); the rest up to this display time is added from the stick's rates, as
+        // the runtime adds the head's turn, so a stick turn starts and stops with no delay (the
+        // camera path above trails the stick by the game's whole pipeline, ~50 ms). Snap turns,
+        // lock-on and the game's own camera stay with the path. VR_NATIVE_TURN_INPUT=0: path only.
+        static const bool input_env_off = [] {
+            const char* value = std::getenv("VR_NATIVE_TURN_INPUT");
+            return value && value[0] == '0';
+        }();
+        const bool input_off = input_env_off || !VR::GetSettings().stick_turn_instant;
+        float stick = NAN;
+        if (!input_off && have && rec.driven && rec.first_person && !rec.menu &&
+            rec.space_serial == recenter_serial) {
+            // Each stick reading is this XR frame's: its rate holds for one refresh after it was
+            // read, not on to the display time (~2 refreshes later), or a release would show a
+            // refresh's turn too many and take it back (measured: a 1-degree step back).
+            const s64 to = std::min(XrToSteady(fs.predictedDisplayTime),
+                                    VR::LastStickRateNs() + fs.predictedDisplayPeriod);
+            stick = VR::StickTurnBetween(rec.turn_taken_ns, to);
+            // Within the frame's spare view (fov_margin_deg round the eyes): a faster turn keeps
+            // the rest of its lag rather than showing past the frame's edge. More than twice that
+            // is a snap or quick turn: left to the path.
+            const float room = std::max(VR::GetSettings().fov_margin_deg, 0.0f) * DegToRadF;
+            if (!(std::abs(stick) <= 2.0f * room + 1e-4f)) {
+                stick = NAN;
+            } else {
+                stick = std::clamp(stick, -room, room);
+            }
+        }
+        const bool use_stick = !std::isnan(stick);
+        if (use_stick) {
+            m.yaw = stick;
+        }
+        const bool moved = path || (use_stick && stick != 0.0f);
         // VR_NATIVE_TURN_LOG=<n> (tests): n lines, one per XR frame: the display time, the shown
-        // frame's record, its camera update's time and heading, and the turn added (a steady
-        // stick turn shows as a straight line of heading + turn over the display time).
+        // frame's record, its camera update's time and heading, the turn added, the path's own
+        // turn and the stick's rate (rad/s) read for this XR frame.
         static s32 log_left = [] {
             const char* value = std::getenv("VR_NATIVE_TURN_LOG");
             return value ? std::max(std::atoi(value), 0) : 0;
         }();
         if (log_left > 0 && have) {
             --log_left;
-            LOG_INFO(Render_Vulkan, "VR native turn log: display {} rec {} tick {} base {:.6f} add {:.6f} moved {}",
+            LOG_INFO(Render_Vulkan,
+                     "VR native turn log: display {} rec {} tick {} base {:.6f} add {:.6f} moved {} "
+                     "path {:.6f} stick {} rate {:.4f}",
                      XrToSteady(fs.predictedDisplayTime), rec.id, rec.tick_ns, rec.base_yaw,
-                     moved ? m.yaw : 0.0f, moved ? 1 : 0);
+                     moved ? m.yaw : 0.0f, moved ? 1 : 0, path_yaw, use_stick ? 1 : 0,
+                     smooth_turn_rate);
         }
         if (!moved) {
             ++st.unmoved;
@@ -30380,6 +30418,7 @@ struct OpenXRPresenter::Impl {
         double motion_deg{}, motion_deg_max{};
         double body_capsules{};
     } late_stats{};
+    static constexpr float DegToRadF = 0.0174532925f;
     struct NativeTurnStats {
         u32 frames{}, moved{}, unmoved{};
         double deg{}, deg_max{};
