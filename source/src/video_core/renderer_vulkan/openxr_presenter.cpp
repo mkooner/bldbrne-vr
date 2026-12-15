@@ -219,8 +219,10 @@
 #endif
 
 #ifdef ENABLE_OPENXR
+#if BBVR_HELD_HAND
+#include "core/vr/held_hand.h"
+#endif
 #ifdef __linux__
-#include "platform/linux/held_hand.h"
 #include <time.h>
 #define XR_USE_TIMESPEC
 #endif
@@ -4489,12 +4491,12 @@ struct OpenXRPresenter::Impl {
         if (++hand_filter_trace_frames%90==0) std::fflush(hand_filter_trace_file);
     }
 
-#ifdef __linux__
-    // platform/linux/held_hand.h: one for each controller space, apart for the body's hands (LocateGrip)
+#if BBVR_HELD_HAND
+    // core/vr/held_hand.h: one for each controller space, apart for the body's hands (LocateGrip)
     // and the controls' (LocateHand), which ask for times of their own.
-    using HeldHands = std::array<std::pair<XrSpace, Linux::HeldHand>, 4>;
+    using HeldHands = std::array<std::pair<XrSpace, VR::HeldHand>, 4>;
     HeldHands held_grips{}, held_hands{};
-    static Linux::HeldHand* HeldHandOf(HeldHands& hands, XrSpace space) {
+    static VR::HeldHand* HeldHandOf(HeldHands& hands, XrSpace space) {
         for (auto& [known, hand] : hands) {
             if (known == space || known == XR_NULL_HANDLE) {
                 known = space;
@@ -4531,8 +4533,8 @@ struct OpenXRPresenter::Impl {
         hand.v = {velocity.linearVelocity.x, velocity.linearVelocity.y, velocity.linearVelocity.z};
         hand.w = {velocity.angularVelocity.x, velocity.angularVelocity.y,
                   velocity.angularVelocity.z};
-#ifdef __linux__
-        if (Linux::HeldHand* const held = HeldHandOf(held_grips, space)) {
+#if BBVR_HELD_HAND
+        if (VR::HeldHand* const held = HeldHandOf(held_grips, space)) {
             std::array<float, 3> v{};
             if (held->Step({time, hand.position_valid && hand.orientation_valid,
                             hand.position_tracked, hand.velocity_valid,
@@ -4779,8 +4781,8 @@ struct OpenXRPresenter::Impl {
         hand.pose_valid = (location.locationFlags & pose_bits) == pose_bits;
         hand.angular = velocity.angularVelocity;
         hand.angular_valid = (velocity.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) != 0;
-#ifdef __linux__
-        if (Linux::HeldHand* const held = HeldHandOf(held_hands, space)) {
+#if BBVR_HELD_HAND
+        if (VR::HeldHand* const held = HeldHandOf(held_hands, space)) {
             std::array<float, 3> v{};
             const auto& p = location.pose.position;
             const auto& l = velocity.linearVelocity;
