@@ -105,31 +105,41 @@ u32 TexelBytes(vk::Format f) {
     }
 }
 
+// Very dark, not only exact zero (the DLSS-off black half measured 2-3 of 255 at the headset):
+// each colour channel at most 8 of 255 (or 0.03).
 bool IsBlack(vk::Format f, const u8* t) {
     switch (f) {
     case vk::Format::eA2B10G10R10UnormPack32:
     case vk::Format::eA2R10G10B10UnormPack32: {
         u32 v;
         std::memcpy(&v, t, 4);
-        return (v & 0x3FFFFFFFu) == 0;
+        return (v & 0x3FFu) <= 32 && ((v >> 10) & 0x3FFu) <= 32 && ((v >> 20) & 0x3FFu) <= 32;
     }
     case vk::Format::eB10G11R11UfloatPack32: {
         u32 v;
         std::memcpy(&v, t, 4);
-        return v == 0;
+        return ((v >> 6) & 0x1Fu) <= 10 && ((v >> 17) & 0x1Fu) <= 10 && ((v >> 27) & 0x1Fu) <= 10;
     }
-    case vk::Format::eR16G16B16A16Sfloat:
-    case vk::Format::eR16G16B16A16Unorm: {
+    case vk::Format::eR16G16B16A16Sfloat: {
         for (u32 c = 0; c < 3; ++c) {
             u16 h;
             std::memcpy(&h, t + 2 * c, 2);
-            if ((h & 0x7FFFu) != 0) // +0 or -0
+            if ((h & 0x7FFFu) > 0x27AEu) // 0.03 in half precision
+                return false;
+        }
+        return true;
+    }
+    case vk::Format::eR16G16B16A16Unorm: {
+        for (u32 c = 0; c < 3; ++c) {
+            u16 v;
+            std::memcpy(&v, t + 2 * c, 2);
+            if (v > 2048)
                 return false;
         }
         return true;
     }
     default: // four 8-bit channels, colour in the first three bytes (RGBA or BGRA)
-        return t[0] == 0 && t[1] == 0 && t[2] == 0;
+        return t[0] <= 8 && t[1] <= 8 && t[2] <= 8;
     }
 }
 

@@ -18,7 +18,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
 // where a headset image's bottom half first turns black. Each probed image gives 16 single texels,
 // 8 spread over its top half and 8 over its bottom half, copied into a small host-visible ring and
 // checked about 300 ms later on the CPU. log/black-probe.txt (written with or without logs) gets one
-// line per image whose bottom half is exactly black while its top half is not, and every 10 s how
+// line per image whose bottom half is very dark (each channel at most 8 of 255) while its top half is not, and every 10 s how
 // many images each stage checked. Stages, in the order a frame passes them:
 //   1 CaptureSource: the game's composite target X when the UI layer copies it (VrUiLayer::CaptureScene)
 //   2 SceneCopy:     that copy (the scene the eyes are made from)
