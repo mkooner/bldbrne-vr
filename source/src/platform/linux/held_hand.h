@@ -12,7 +12,9 @@ namespace Linux {
 class HeldHand {
 public:
     using Vector = std::array<float, 3>;
-    static constexpr std::int64_t MaxHoldNs = 350'000'000;
+    // The PS VR2 controllers' position goes on from their motion sensors while the cameras do not see
+    // them; a hard swing is easily longer unseen than 350 ms (5 of 15 test swings landed; 15 at 1 s).
+    static constexpr std::int64_t MaxHoldNs = 1'000'000'000;
     static constexpr float MaxSpeed = 12.0f;
 
     bool Estimate(std::int64_t time, Vector position, bool pose_valid, bool tracked,
@@ -24,10 +26,16 @@ public:
         }
         // Queries for an earlier predicted display time must not rewind the history.
         if (time < last) return false;
+        // Asked again for the same time: the same answer.
+        if (time == last && estimated) {
+            velocity = estimate;
+            return true;
+        }
         // Native samples always win, including the first frame after reacquisition.
         if (tracked && velocity_valid) {
             previous = position;
             last = seen = time;
+            estimated = false;
             return false;
         }
         if (!seen || time == last) return false;
@@ -50,14 +58,19 @@ public:
         }
         previous = position;
         last = time;
-        velocity = v;
+        velocity = estimate = v;
+        estimated = true;
         return true;
     }
 
-    void Reset() { last = seen = 0; }
+    void Reset() {
+        last = seen = 0;
+        estimated = false;
+    }
 
 private:
-    Vector previous{};
+    Vector previous{}, estimate{};
+    bool estimated{};
     std::int64_t last{}, seen{};
 };
 } // namespace Linux
