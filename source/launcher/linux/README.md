@@ -26,20 +26,9 @@ On first launch, Play shows the upscaler or reduced far shadows selected for you
 
 ## Building
 
-On Arch Linux:
+Build the emulator with the repository's Linux SDL build instructions and populated submodules. Build the launcher and benchmark runtime separately.
 
 ```sh
-sudo pacman -S --needed base-devel clang cmake ninja git python tk openal sndio alsa-lib libpulse \
-    libx11 libxext libxcursor libxi libxss libxtst libxrandr libusb util-linux-libs \
-    vulkan-headers vulkan-icd-loader fontconfig
-git submodule update --init --recursive --depth 1
-```
-
-Run these from the `source` folder. They build the emulator, then the launcher and the benchmark runtime.
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-cmake --build build --target shadps4 --parallel
 cmake -S launcher -B build-launcher -DCMAKE_BUILD_TYPE=Release
 cmake --build build-launcher --parallel
 cmake --install build-launcher --prefix "$PWD/linux-launcher"
@@ -105,3 +94,19 @@ The launcher smoke test uses disposable game metadata and a recording executable
 Fetch the pinned NVIDIA SDK with `python3 tools/upscalers/fetch_temporal_dependencies.py --provider dlss-linux`. Configure the project's `adapted/dlss_bridge` with `DLSS_SDK_ROOT` pointing to the verified `local/dependencies/dlss-linux` tree and `VR_DLSS_PROJECT_ID=912f2bf4-a4f6-52b1-ab87-390c03f12ff9`. Build `adapted/fsr4_bridge` against Linux Vulkan headers and loader. Both source directories are under `tools/upscalers`. Pass the resulting shared libraries, verified SDK tree, and the Windows release's FSR shader manifest to the packager. It checks the shader assets against that manifest and includes the guarded pass 11 for every preset and height tier.
 
 For FSR 3.1.5 use FireBurn/FSR-Vulkan at c64f093404125e960813f95f1996c14780f0dd69. Set `FSR31_SOURCE` to that checkout, put DXC and spirv-val on PATH and run `adapted/fsr31_bridge/build_ldr.py` using Python. Configure `adapted/fsr31_bridge` with `-DFSR31_SOURCE=<checkout> -DFSR31_PRODUCTION=ON`, build and run ctest. The package takes the resulting shared library and the release FSR 3.1.5 license directory.
+
+## Runtime checks and CPU placement
+
+This tree selectively adapts mkooner’s [Linux improvements](https://github.com/bldbrne-vr/bldbrne-vr/pull/49), [tracking recovery](https://github.com/bldbrne-vr/bldbrne-vr/pull/51) and [Sense controller fix](https://github.com/bldbrne-vr/bldbrne-vr/pull/52). The reviewed heads were `b54d9fb4`, `b9acb1a3` and `0e0a6a35`.
+
+- On Linux with Monado, a grip with a valid pose and tracked orientation can bridge up to 350 ms of missing tracking using successive positions. Set `BBVR_HAND_RECOVERY=0` to compare against native samples alone. Check each hand, loss of tracking, refocus, recentering and the first movement after the hand becomes visible again.
+- Test PS VR2 Sense controllers connected both before and during startup. In VR, SDL should ignore the two Sense gamepad IDs. A separate gamepad should still turn normally. Flat mode keeps the original SDL behavior.
+- Check startup on X11 and Wayland, native stereo and DIBR, a graphics restart, and two launches sharing a shader folder. The second process should fall back to memory if the first still holds the lock after three seconds.
+- Linux Clang builds can opt into `BBVR_PGO=GENERATE` and `USE` with a Linux-trained `BBVR_PGO_PROFILE`. Profile use requires LLD. Release builds do not turn this on automatically.
+
+For a CPU comparison, completely exit the launcher before each run. Keep the headset rate, resolution, route and warm shader cache the same. Alternate baseline and experiment runs. Compare CPU frame times, slow frames and missed refreshes.
+
+- On Windows, start the launcher from PowerShell with `$env:BBVR_RENDER_L3='1'`. Look for three `Render L3:` lines in `user/log/render-diagnostics.txt` with different CPU set IDs for Stage B, the command processor and the recorder. The selected cores share a last-level cache and NUMA node. Windows can still schedule other work there. Hybrid, restricted and unsupported topologies retain normal scheduling. Set `$env:BBVR_RENDER_L3='0'` for the baseline.
+- On Linux, use `BBVR_RENDER_L3=1 ./Bldbrne-VR` to test affinity on a CPU with at least three L3 groups. The renderer shares one group, the main game threads use another, and other named threads stay outside the renderer group. A restricted CPU mask or missing topology data disables this experiment. Omit the variable for the baseline.
+
+To run the portable logic checks from the repository root, use `clang++ -std=c++23 -I src tests/test_vr_port_standalone.cpp -o /tmp/bbvr-layout-test && /tmp/bbvr-layout-test`. This exercises the controller and CPU decisions without changing thread affinity.

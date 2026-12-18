@@ -19,12 +19,12 @@ layout(set = 0, binding = 1, r32f) uniform writeonly image2DArray inv_z_img;
 
 layout(push_constant) uniform Push {
     vec4 k;     // 1/near, 1/near - 1/far, the viewport's minDepth, 1 / (maxDepth - minDepth)
-    ivec4 dims; // width, height, layers, unused
+    ivec4 dims; // exclusive end x/y, origin x/y in the original depth image
 } pc;
 
 void main() {
-    const ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
-    if (p.x >= pc.dims.x || p.y >= pc.dims.y || p.z >= pc.dims.z) {
+    const ivec3 p = ivec3(gl_GlobalInvocationID.xyz) + ivec3(pc.dims.zw, 0);
+    if (p.x >= pc.dims.x || p.y >= pc.dims.y) {
         return;
     }
     const float d = texelFetch(depth_tex, p, 0).r;

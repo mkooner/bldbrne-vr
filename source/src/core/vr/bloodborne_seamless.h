@@ -6,6 +6,7 @@
 #include <cstddef>
 
 #include "common/types.h"
+#include "core/vr/coop_down.h"
 
 namespace Libraries::Net { struct P2PSidePeerInfo; }
 
@@ -24,7 +25,20 @@ bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size);
 // We are in a session that is kept through loads (a partner's frames stop while one of us loads:
 // he is still here). Any thread.
 [[nodiscard]] bool SeamlessKept();
+// A downed co-op partner's body is kept in sight (bloodborne_seamless.cpp DownedBodyTick): called
+// where a character's pose is written. Nothing for anyone else.
+void SeamlessKeepDownedBody(u8* chr);
 // The game's own Online / Offline (GameMan+0x1590, IsOnlineMode); true before the game is up.
 [[nodiscard]] bool GameOnlineMode();
+
+// A Blood Vial for the partner (the user, 2026-12-14). The partner the vial's stab reached, as the
+// co-op tick last read him (coop_down.h PartnerBody, at most 250 ms old): down, full, in a boss
+// fight, room member. Any thread (bloodborne_heal.cpp GiveVial, the main player's update).
+[[nodiscard]] bool SeamlessGiveTarget(u64 token, VR::CoopDown::PartnerBody& out);
+// Called from the player update only when ready to apply one heal.
+[[nodiscard]] bool SeamlessTakeHeal(u8* player);
+// Tells him (the side channel's 'B','V' word, twice): down, 5 s off his countdown; up, the vial's
+// heal, his game's own. Our vial is already taken.
+void SeamlessSendVial(const VR::CoopDown::PartnerBody& target);
 
 } // namespace VR::Bloodborne

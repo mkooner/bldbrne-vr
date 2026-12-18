@@ -8,12 +8,16 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/vr/coop_down.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/eye_distance.h"
 #include "core/vr/eye_history.h"
 #include "core/vr/free_camera.h"
+#include "core/vr/native_turn.h"
+#include "core/vr/native_turn_prepare.h"
 #include "video_core/renderer_vulkan/vr_native_turn.h"
+#include "video_core/renderer_vulkan/vr_native_turn_math.h"
 #include "video_core/native_stereo/native_stereo.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 
@@ -29,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -219,12 +224,12 @@
 #endif
 
 #ifdef ENABLE_OPENXR
-#if BBVR_HELD_HAND
-#include "core/vr/held_hand.h"
-#endif
 #ifdef __linux__
+#include "platform/linux/held_hand.h"
 #include <time.h>
+#ifndef XR_USE_TIMESPEC
 #define XR_USE_TIMESPEC
+#endif
 #endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -1858,6 +1863,7 @@ struct OpenXRPresenter::Impl {
             SetSessionPause(false);
             frame_thread.join();
         }
+        native_build.Drain(); // before device/session teardown, without queue locks
         const auto t1 = Clock::now();
         // never unlocked: the process ends (the runtime's own queue's lock too: no acquire,
         // release or wait reaches it again)
@@ -1909,6 +1915,7 @@ struct OpenXRPresenter::Impl {
             SetSessionPause(false);
             frame_thread.join();
         }
+        native_build.Drain(); // before device/session teardown, without queue locks
         if (trace_file != nullptr) {
             std::fclose(trace_file);
         }
@@ -1934,11 +1941,12 @@ struct OpenXRPresenter::Impl {
         VR::Graphics::SetHeadset(0, 0, 0);
         VR::Graphics::SetHeadset(1, 0, 0);
         StopWarpDoneWatcher();
-        late.Shutdown();
+        if (late)
+            late->Shutdown();
         eye_cant.Shutdown();
         present_eye_transform.Shutdown();
         if (warp_done_semaphore) {
-            late.SetDoneSemaphore({});
+            late->SetDoneSemaphore({});
             instance.GetDevice().destroySemaphore(warp_done_semaphore);
             warp_done_semaphore = vk::Semaphore{};
         }
@@ -2004,6 +2012,12 @@ struct OpenXRPresenter::Impl {
                                      "runtime shares the graphics queue, as before");
         }
         xr_runtime = VrXrQueuePolicy::Classify(runtime.runtime_name);
+#ifdef __linux__
+        const auto* recovery = std::getenv("BBVR_HAND_RECOVERY");
+        recover_grips = runtime.runtime_name.find("Monado") != std::string::npos &&
+                        !(recovery && *recovery == '0');
+        ResetGripHistory();
+#endif
         runtime_y_menu = VR::YMenu::RuntimeUsesY(runtime.runtime_name);
         swapchain_mips = VrXrQueuePolicy::SwapchainMips(
             xr_runtime, std::getenv("VR_UI_NO_MIPS"), std::getenv("VR_SWAPCHAIN_MIPS"));
@@ -2263,7 +2277,7 @@ struct OpenXRPresenter::Impl {
         auto& runtime = Runtime();
         PFN_xrConvertTimespecTimeToTimeKHR convert{};
         if (!runtime.has_timespec_time ||
-            XR_FAILED(runtime.LoadFunction("xrConvertTimespecTimeToTimeKHR", convert))) {
+            XR_FAILED(runtime.LoadFunction("xrConvertTimespecTimeToTimeKHR", convert)) || !convert) {
             LOG_INFO(Render_Vulkan, "VR: XrTime offset vs steady_clock: not measured (the runtime "
                                     "has no XR_KHR_convert_timespec_time); XrTime taken as the "
                                     "steady clock");
@@ -2273,7 +2287,7 @@ struct OpenXRPresenter::Impl {
         for (auto& sample : samples) {
             timespec at{};
             sample.steady_before = SteadyNs();
-            clock_gettime(CLOCK_MONOTONIC, &at);
+            if (clock_gettime(CLOCK_MONOTONIC, &at) != 0) return;
             sample.steady_after = SteadyNs();
             XrTime time{};
             if (const XrResult r = convert(runtime.instance, &at, &time); XR_FAILED(r)) {
@@ -2621,33 +2635,54 @@ struct OpenXRPresenter::Impl {
     // The late warp (vr.ini late_warp, renderer_vulkan/vr_late_warp.h): its pipelines compiled
     // here, before the frame thread starts (the swapchain comes with the first DIBR pair), in the
     // eye swapchains' format (EnsureSwapchains picks it the same way). A failure leaves it off.
-    void InitLateWarp() {
-        s32 mode = VR::GetSettings().late_warp;
-        if (const char* env = std::getenv("VR_LATE_WARP")) {
-            mode = std::atoi(env);
+    // Both paths store raw RGBA/BGRA bytes. Always negotiate the same order,
+    // including diagnostic overrides, regardless of which path starts first.
+    s64 EyeFormat(bool log) const {
+        if (supported_formats.empty())
+            return VK_FORMAT_UNDEFINED;
+        s64 selected{};
+        const s64 exact = static_cast<s64>(static_cast<VkFormat>(SrgbVariant(frame_format)));
+        if (std::ranges::find(supported_formats, exact) != supported_formats.end()) {
+            selected = exact;
+        } else {
+            static constexpr std::array fallback{
+                static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB),
+                static_cast<s64>(VK_FORMAT_B8G8R8A8_SRGB),
+            };
+            const auto it = std::ranges::find_if(supported_formats, [](s64 f) {
+                return std::ranges::find(fallback, f) != fallback.end();
+            });
+            selected = it != supported_formats.end() ? *it : supported_formats.front();
+            if (log) {
+                LOG_WARNING(Render_Vulkan,
+                            "OpenXR: no sRGB swapchain matching frame format {}; using blits",
+                            vk::to_string(frame_format));
+            }
         }
-        // The native turn warp (vr_native_turn.h) uses the late warp's swapchain and queue
-        // handling, not the DIBR warp: its pipelines made, late_enabled left off.
-        const bool native_only = mode <= 0 && NativeStereo::Enabled() && VrNativeTurn::Enabled();
-        if (mode <= 0 && !native_only) {
-            LOG_INFO(Render_Vulkan, "VR late warp: off (vr.ini late_warp=0)");
-            return;
+
+        if (const char* forced = std::getenv("VR_XR_FORMAT")) {
+            const std::string_view requested{forced};
+            const s64 forced_format = requested == "rgba"
+                ? static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB)
+                : requested == "bgra" ? static_cast<s64>(VK_FORMAT_B8G8R8A8_SRGB) : 0;
+            if (forced_format && std::ranges::find(supported_formats, forced_format) !=
+                                     supported_formats.end()) {
+                selected = forced_format;
+                if (log) {
+                    LOG_WARNING(Render_Vulkan, "OpenXR diagnostic VR_XR_FORMAT={}: using {}",
+                                requested, vk::to_string(static_cast<vk::Format>(selected)));
+                }
+            } else if (log) {
+                LOG_WARNING(Render_Vulkan,
+                            "OpenXR diagnostic VR_XR_FORMAT={} is invalid or unsupported; "
+                            "keeping the negotiated format", requested);
+            }
         }
-        const s64 format = static_cast<s64>(static_cast<VkFormat>(SrgbVariant(frame_format)));
-        if (std::ranges::find(supported_formats, format) == supported_formats.end()) {
-            LOG_WARNING(Render_Vulkan, "VR late warp: off (the runtime has no {} swapchains)",
-                        vk::to_string(SrgbVariant(frame_format)));
-            return;
-        }
-        const auto start = std::chrono::steady_clock::now();
-        // Left-handed play: its eyes made in the swapchain's format and blitted in mirrored
-        // (VrLateWarp::SetMirror), before its first frame.
-        late.SetMirror(mirror_world);
-        if (!late.Init(VrLateWarp::FromInstance(instance, Scheduler::submit_mutex), session,
-                       format)) {
-            return;
-        }
-        late.SetStampWriter([this](vk::CommandBuffer cmdbuf, vk::Image image,
+        return selected;
+    }
+
+    void ConfigureLateWarp(VrLateWarp& warp) {
+        warp.SetStampWriter([this](vk::CommandBuffer cmdbuf, vk::Image image,
                                    const XrRect2Di& rect, const std::array<u64, 4>& rows) {
             if (StampsEnabled()) {
                 WriteStamp(cmdbuf, image, rect, rows);
@@ -2659,7 +2694,7 @@ struct OpenXRPresenter::Impl {
             // queue around its swapchain image (Submit holds both queues' locks): its own batch
             // waits for the runtime's work up to the image's acquire and signals the timeline the
             // XR queue waits for before the release (no empty batches on the graphics queue).
-            late.SetQueueHooks({
+            warp.SetQueueHooks({
                 .after_acquire = [this] { late_acquire_value = xrq.SignalRuntime(); },
                 .before_submit =
                     [this] {
@@ -2671,22 +2706,119 @@ struct OpenXRPresenter::Impl {
                     [this](const VrLateWarp::QueueSync& sync) {
                         xrq.GameBatchSubmitted(
                             {sync.wait, sync.wait_value, sync.signal, sync.signal_value});
+                        return xrq.Ordered();
                     },
             });
         }
-        if (native_only) {
-            native_turn_on = true;
-            LOG_INFO(Render_Vulkan,
-                     "VR native turn warp: on (native_turn_warp=1: the world turned in the eyes, "
-                     "the hunter's body as drawn; the UI and overlay as layers)");
+    }
+
+    struct NativeBuild {
+        std::unique_ptr<VrLateWarp> warp;
+        VrNativeTurn::DepthPipeline depth;
+    };
+
+    // Frame thread under xr_mutex. Only hand private resources to the draw
+    // producer after rechecking both the request and the previous GPU drain.
+    void PrepareNativeTurn() {
+        if (late_stopped)
+            return;
+        const auto requested = [] {
+            return VR::NativeTurn::SessionOptions().Requested(VR::GetSettings());
+        };
+        const auto format = *pending_native_turn;
+        if (!native_build.Busy()) {
+            if (!requested() || !VrNativeTurn::CanStart())
+                return;
+            const auto device = VrLateWarp::FromInstance(instance, Scheduler::submit_mutex);
+            // The worker gets device handles by value, never the presenter.
+            // Init stores the session handle but does no XR calls or queue work.
+            if (native_build.Start([device, xr = session, format](std::stop_token stop) -> NativeBuild {
+                    Common::SetCurrentThreadName("shadPS4:TurnPipelines");
+                    if (stop.stop_requested())
+                        return {};
+                    auto warp = std::make_unique<VrLateWarp>();
+                    if (!warp->Init(device, xr, format, true, stop) || stop.stop_requested())
+                        return {};
+                    auto depth = VrNativeTurn::PrepareDepth(device.device, stop);
+                    if (!depth.pipeline || stop.stop_requested())
+                        return {};
+                    return {std::move(warp), std::move(depth)};
+                })) {
+                LOG_INFO(Render_Vulkan, "VR native turn: preparing pipelines in background");
+                return;
+            }
+            pending_native_turn.reset();
+            VrNativeTurn::Stop();
+            LOG_WARNING(Render_Vulkan, "VR native turn: cannot start pipeline worker");
             return;
         }
+
+        auto built = native_build.Poll(requested());
+        if (!built || !requested() || !VrNativeTurn::CanStart())
+            return;
+        pending_native_turn.reset();
+        if (!built->warp) {
+            VrNativeTurn::Stop();
+            LOG_WARNING(Render_Vulkan, "VR native turn: preparation failed, keeping original eyes");
+            return;
+        }
+        built->warp->SetSwapchainLimit({max_swapchain_w, max_swapchain_h});
+        ConfigureLateWarp(*built->warp);
+        if (!VrNativeTurn::Start(instance, std::move(built->depth))) {
+            LOG_WARNING(Render_Vulkan, "VR native turn: capture unavailable, keeping original eyes");
+            VrNativeTurn::Stop();
+            return;
+        }
+        late = std::move(built->warp);
+        if (const char* value = std::getenv("VR_LATE_MOTION"))
+            late_motion_env = std::atoi(value) > 0 ? 1 : 0;
+        native_turn_format = format;
+        native_turn_on = true;
+        late_motion_on = VrNativeTurn::Enabled();
+        LOG_INFO(Render_Vulkan, "VR native turn warp: {} (native_turn_warp=1, UI and overlay as layers)",
+                 late_motion_on ? "on" : "ready, waiting for Smooth motion");
+    }
+
+    void InitLateWarp() {
+        s32 mode = VR::GetSettings().late_warp;
+        if (const char* env = std::getenv("VR_LATE_WARP")) {
+            mode = std::atoi(env);
+        }
+        // Native turn uses the late warp's swapchain and queue handling.
+        // Only DIBR sets late_enabled and prepares its pipelines synchronously.
+        const bool native_only = mode <= 0 && NativeStereo::Enabled() && StereoCopyEnabled() &&
+                                 !mirror_world && VR::NativeTurn::SessionOptions().allowed;
+        if (mode <= 0 && !native_only) {
+            LOG_INFO(Render_Vulkan, "VR late warp: off (vr.ini late_warp=0)");
+            return;
+        }
+        const s64 format = native_only ? EyeFormat(false) : static_cast<s64>(SrgbVariant(frame_format));
+        if ((native_only && format != VK_FORMAT_R8G8B8A8_SRGB && format != VK_FORMAT_B8G8R8A8_SRGB) ||
+            std::ranges::find(supported_formats, format) == supported_formats.end()) {
+            LOG_WARNING(Render_Vulkan, "VR late warp: off (the runtime has no {} swapchains)",
+                        vk::to_string(SrgbVariant(frame_format)));
+            return;
+        }
+        if (native_only) {
+            const auto& options = VR::NativeTurn::SessionOptions();
+            VR::NativeTurn::live_available.store(!options.force_warp && VR::GetSettings().ui_layer == 1);
+            pending_native_turn = format;
+            return;
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        late = std::make_unique<VrLateWarp>();
+        late->SetMirror(mirror_world);
+        late->SetSwapchainLimit({max_swapchain_w, max_swapchain_h});
+        if (!late->Init(VrLateWarp::FromInstance(instance, Scheduler::submit_mutex), session, format))
+            return;
+        ConfigureLateWarp(*late);
         late_enabled.store(true);
         StartWarpDoneWatcher();
         if (const char* ab = std::getenv("VR_LATE_AB_S")) {
             late_ab_period_s = std::max(std::strtof(ab, nullptr), 0.0f);
         }
-        late_motion_on = VR::GetSettings().late_warp_motion;
+        late_motion_on = VR::GetSettings().late_warp_motion.Load();
         if (const char* env = std::getenv("VR_LATE_MOTION")) {
             late_motion_on = std::atoi(env) > 0;
             late_motion_env = late_motion_on ? 1 : 0;
@@ -2763,42 +2895,8 @@ struct OpenXRPresenter::Impl {
         VR::SetMenuPanelAim(false);
         staged = {};
 
-        const s64 exact = static_cast<s64>(static_cast<VkFormat>(SrgbVariant(frame_format)));
-        if (std::ranges::find(supported_formats, exact) != supported_formats.end()) {
-            swapchain_format = exact;
-            copy_compatible = true;
-        } else {
-            static constexpr std::array fallback{
-                static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB),
-                static_cast<s64>(VK_FORMAT_B8G8R8A8_SRGB),
-            };
-            const auto it = std::ranges::find_if(supported_formats, [](s64 f) {
-                return std::ranges::find(fallback, f) != fallback.end();
-            });
-            swapchain_format = it != supported_formats.end() ? *it : supported_formats.front();
-            copy_compatible = false;
-            LOG_WARNING(Render_Vulkan,
-                        "OpenXR: no sRGB swapchain matching frame format {}; using blits",
-                        vk::to_string(frame_format));
-        }
-
-        if (const char* forced = std::getenv("VR_XR_FORMAT")) {
-            const std::string_view requested{forced};
-            const s64 forced_format = requested == "rgba"
-                ? static_cast<s64>(VK_FORMAT_R8G8B8A8_SRGB)
-                : requested == "bgra" ? static_cast<s64>(VK_FORMAT_B8G8R8A8_SRGB) : 0;
-            if (forced_format && std::ranges::find(supported_formats, forced_format) !=
-                                     supported_formats.end()) {
-                swapchain_format = forced_format;
-                copy_compatible = swapchain_format == exact;
-                LOG_WARNING(Render_Vulkan, "OpenXR diagnostic VR_XR_FORMAT={}: using {}",
-                            requested, vk::to_string(static_cast<vk::Format>(swapchain_format)));
-            } else {
-                LOG_WARNING(Render_Vulkan,
-                            "OpenXR diagnostic VR_XR_FORMAT={} is invalid or unsupported; "
-                            "keeping the negotiated format", requested);
-            }
-        }
+        swapchain_format = EyeFormat(true);
+        copy_compatible = swapchain_format == static_cast<s64>(SrgbVariant(frame_format));
 
         for (u32 s = 0; s < PresentSwapchains; ++s) {
             auto& eye = swapchains[s];
@@ -2995,6 +3093,9 @@ struct OpenXRPresenter::Impl {
                 const auto& changed =
                     *reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
                 session_state = changed.state;
+#ifdef __linux__
+                ResetGripHistory();
+#endif
                 state_since = std::chrono::steady_clock::now();
                 LOG_INFO(Render_Vulkan, "OpenXR session state {}",
                          SessionStateName(session_state));
@@ -3077,6 +3178,9 @@ struct OpenXRPresenter::Impl {
                 // Relearn them while preserving the smoothed pose through the transition.
                 finger_senses = {};
                 LogInteractionProfiles();
+#ifdef __linux__
+                ResetGripHistory();
+#endif
                 haptic_hz_refused = {};
                 RefreshHapticHz();
             } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
@@ -3330,6 +3434,9 @@ struct OpenXRPresenter::Impl {
     // kept across frames moves or is dropped, and the camera tick is told (recenter_serial: the
     // new space serial).
     void ChangeSpace(const VR::Space::Shift& shift, XrSpace space) {
+#ifdef __linux__
+        ResetGripHistory();
+#endif
         if (space != XR_NULL_HANDLE && space != local_space) {
             if (retired_space != XR_NULL_HANDLE) {
                 xrDestroySpace(retired_space); // the one before: nothing holds it any more
@@ -3634,8 +3741,10 @@ struct OpenXRPresenter::Impl {
     }
 
     void UpdateSessionPause() {
+        // (With a partner in the world the headset off does not pause: session_pause.h.)
         const bool focus_pause = pause_policy.Update(session_state == XR_SESSION_STATE_FOCUSED,
-                                                     ready && !exit_requested);
+                                                     ready && !exit_requested,
+                                                     VR::SharedWorld());
         const bool choice_pause = ready && !exit_requested && VR::SoftSave::Mailbox().Prompt();
         if (soft_save_choice_pause && !choice_pause) {
             const auto tick = VR::HeadsetPause().ReadClock([] { return Common::FencedRDTSC(); });
@@ -4351,8 +4460,23 @@ struct OpenXRPresenter::Impl {
             sample.steady_ns - filter_weapon.ns < 250'000'000 &&
             VR::Body::Tremor::FlexibleWhip(filter_weapon.variation / 10, filter_weapon.form_b);
         std::array<VR::Body::TrackedHand,2> raw_hands{}, filtered_hands{};
+#ifdef __linux__
+        std::array<bool, 2> recovered{};
+        std::array<Linux::HeldHand::Vector, 2> recovered_velocity{};
+#endif
         for (size_t i = 0; i < spaces.size(); ++i) {
             LocateGrip(spaces[i], time, sample.hand[i]);
+#ifdef __linux__
+            if (recover_grips) {
+                const auto& h = sample.hand[i];
+                const bool usable = h.position_valid && h.orientation_valid &&
+                    h.orientation_tracked && VR::Body::IsFinite(h.q) &&
+                    VR::Body::Dot(h.q, h.q) > 0.5f && sample.head_valid &&
+                    session_state == XR_SESSION_STATE_FOCUSED;
+                recovered[i] = body_grips[i].Estimate(time, {h.p.x, h.p.y, h.p.z}, usable,
+                    h.position_tracked, h.velocity_valid, recovered_velocity[i]);
+            }
+#endif
             if (trace_filter) raw_hands[i] = sample.hand[i];
             sample.hand[i].trigger = body_analog[i]; // the previous XR frame's input sync
             sample.hand[i].grip = body_analog[2 + i];
@@ -4393,6 +4517,20 @@ struct OpenXRPresenter::Impl {
         ApplyMusicBoxHand(sample);
         ApplyFingerRig(sample, time);
         ApplyPhysicalLever(sample);
+#ifdef __linux__
+        // Only restore a live grip for arm rendering and swing motion. Keep the original
+        // tracking flags for gun reloads, two-hand grabs, bow, levers and finger gestures.
+        if (recover_grips) {
+            for (size_t i = 0; i < recovered.size(); ++i) {
+                auto& h = sample.hand[i];
+                if (!recovered[i] || (h.position_tracked && h.velocity_valid) ||
+                    (i == 1 && grip_adjust.Frozen()) || physical_lever_out.owns_grip[i]) continue;
+                const auto& v = recovered_velocity[i];
+                h.v = {v[0], v[1], v[2]};
+                h.velocity_valid = h.position_tracked = true;
+            }
+        }
+#endif
         const auto intent_hand = sample.hand[1];
         ApplyWeaponWeight(sample);
         if (weapon_weight_active) {
@@ -4491,19 +4629,14 @@ struct OpenXRPresenter::Impl {
         if (++hand_filter_trace_frames%90==0) std::fflush(hand_filter_trace_file);
     }
 
-#if BBVR_HELD_HAND
-    // core/vr/held_hand.h: one for each controller space, apart for the body's hands (LocateGrip)
-    // and the controls' (LocateHand), which ask for times of their own.
-    using HeldHands = std::array<std::pair<XrSpace, VR::HeldHand>, 4>;
-    HeldHands held_grips{}, held_hands{};
-    static VR::HeldHand* HeldHandOf(HeldHands& hands, XrSpace space) {
-        for (auto& [known, hand] : hands) {
-            if (known == space || known == XR_NULL_HANDLE) {
-                known = space;
-                return &hand;
-            }
-        }
-        return nullptr;
+#ifdef __linux__
+    // The body and the controls locate at different XrTimes. Keep both histories
+    // on the XR thread, before handedness and weapon smoothing are applied.
+    bool recover_grips{};
+    std::array<Linux::HeldHand, 2> body_grips{}, swing_grips{};
+    void ResetGripHistory() {
+        body_grips = {};
+        swing_grips = {};
     }
 #endif
 
@@ -4533,17 +4666,6 @@ struct OpenXRPresenter::Impl {
         hand.v = {velocity.linearVelocity.x, velocity.linearVelocity.y, velocity.linearVelocity.z};
         hand.w = {velocity.angularVelocity.x, velocity.angularVelocity.y,
                   velocity.angularVelocity.z};
-#if BBVR_HELD_HAND
-        if (VR::HeldHand* const held = HeldHandOf(held_grips, space)) {
-            std::array<float, 3> v{};
-            if (held->Step({time, hand.position_valid && hand.orientation_valid,
-                            hand.position_tracked, hand.velocity_valid,
-                            {hand.p.x, hand.p.y, hand.p.z}, {hand.v.x, hand.v.y, hand.v.z}}, v)) {
-                hand.v = {v[0], v[1], v[2]};
-                hand.position_tracked = hand.velocity_valid = true;
-            }
-        }
-#endif
     }
 
     // An upside-down LOCAL (2026-10-15: SteamVR started cold by the game gives one: the head's up
@@ -4738,6 +4860,36 @@ struct OpenXRPresenter::Impl {
         // orientation itself).
         XrVector3f angular{};
         bool angular_valid{false};
+#ifdef __linux__
+        bool orientation_tracked{};
+        bool estimated_swing{};
+        XrVector3f swing_velocity{};
+        void RecoverSwing(Linux::HeldHand& history, XrTime time, bool usable) {
+            Linux::HeldHand::Vector v;
+            const VR::Body::Quat q{orientation.x, orientation.y, orientation.z, orientation.w};
+            const bool pose_ok = usable && pose_valid && orientation_tracked &&
+                                 VR::Body::IsFinite(q) && VR::Body::Dot(q, q) > 0.5f;
+            estimated_swing = history.Estimate(time, {position.x, position.y, position.z},
+                                               pose_ok, position_tracked, valid, v);
+            if (estimated_swing) swing_velocity = {v[0], v[1], v[2]};
+        }
+#endif
+        // Keep inferred motion out of grabs, menus, locomotion and other gestures.
+#ifdef __linux__
+        bool Measured() const { return valid && !estimated_swing; }
+        HandState ForSwing() const {
+            if (estimated_swing && !valid) {
+                auto result = *this;
+                result.velocity = swing_velocity;
+                result.valid = true;
+                return result;
+            }
+            return *this;
+        }
+#else
+        bool Measured() const { return valid; }
+        const HandState& ForSwing() const { return *this; }
+#endif
     };
 
     // Head pose and timing for motion gestures (LOCAL space, at the predicted display time).
@@ -4773,6 +4925,9 @@ struct OpenXRPresenter::Impl {
         const bool has_velocity = (velocity.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT);
         hand.position_tracked = (location.locationFlags & tracked) == tracked;
         hand.valid = hand.position_tracked && has_velocity;
+#ifdef __linux__
+        hand.orientation_tracked = (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0;
+#endif
         hand.orientation = location.pose.orientation;
         hand.orientation_valid =
             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
@@ -4781,18 +4936,6 @@ struct OpenXRPresenter::Impl {
         hand.pose_valid = (location.locationFlags & pose_bits) == pose_bits;
         hand.angular = velocity.angularVelocity;
         hand.angular_valid = (velocity.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) != 0;
-#if BBVR_HELD_HAND
-        if (VR::HeldHand* const held = HeldHandOf(held_hands, space)) {
-            std::array<float, 3> v{};
-            const auto& p = location.pose.position;
-            const auto& l = velocity.linearVelocity;
-            if (held->Step({time, hand.pose_valid, hand.position_tracked, has_velocity,
-                            {p.x, p.y, p.z}, {l.x, l.y, l.z}}, v)) {
-                hand.velocity = {v[0], v[1], v[2]};
-                hand.valid = true;
-            }
-        }
-#endif
         if (!velocity_logged && (location.locationFlags & tracked) == tracked) {
             velocity_logged = true;
             LOG_INFO(Render_Vulkan, "OpenXR hand velocity {}",
@@ -5151,6 +5294,10 @@ struct OpenXRPresenter::Impl {
         QuickCancel("controls reset");
         (void)VR::RoomscaleWalkInput(false);
         lean.Reset();
+        lean_iframes.Reset();
+        lean_attack = {};
+        iframes_granted_duck = false;
+        iframes_early_t = iframes_full_until = -1.0;
         duck_iframes.Reset();
         lean_stick_left = lean_circle_in = 0.0f;
         if (grip_adjust.Cancel()) {
@@ -5908,9 +6055,11 @@ struct OpenXRPresenter::Impl {
             page_test_opened = true;
             page.RequestOpen();
         }
-        if (page.PollOpen() && page_layer.Failed()) {
-            page.Close("its layer failed earlier"); // never an invisible page owning the input
-        } else if (page.IsOpen() && !page_input_owned) {
+        if (page.PollOpen(page_layer.Failed())) {
+            // A notice can give way to a full page without an intervening hidden frame.
+            ResetPagePlacement();
+        }
+        if (page.IsOpen() && !page_input_owned) {
             page_input_owned = true;
             // A gamepad play style opens on the gamepad's button names (the death choice opens
             // by itself, before any press could tell which controller is in your hands).
@@ -5927,11 +6076,10 @@ struct OpenXRPresenter::Impl {
             page_point_pace = page_other_pace = page_grip_l_pace = page_grip_r_pace = {};
             page_armed = false;
             page_dir = -1;
-            page_placed_logged = false;
             page_pointer_active = page_ray_seen = false;
             SwitchContext(raw, "VR page", true);
         }
-        if (page.IsOpen() && !VR::SoftSave::Mailbox().Prompt() && !menu_open && menu_closed_time > 0.3f) {
+        if (page.IsOpen() && !menu_open && menu_closed_time > 0.3f) {
             page.GameMenuClosed(); // the game left its menu under the page
         }
         if (!page.IsOpen() && (page_input_owned || page_close_all)) {
@@ -5968,14 +6116,14 @@ struct OpenXRPresenter::Impl {
                     raw[PhysX] && !blocked[PhysX]);
                 // Use the user's existing snap/smooth turn preference; no roll or stick pitch.
                 if (std::abs(look.x)<.3f) stick_armed=true;
-                if (settings.snap_turn_deg>0) {
+                if (const float snap = settings.snap_turn_deg.Load(); snap > 0.0f) {
                     if (stick_armed && std::abs(look.x)>.7f) {
-                        VR::AddTurn(std::copysign(settings.snap_turn_deg * .01745329252f, look.x));
+                        VR::AddTurn(std::copysign(snap * .01745329252f, look.x));
                         stick_armed=false;
                     }
                 } else {
                     smooth_turn_rate = (std::abs(look.x)>.2f ? look.x : 0.f) *
-                        settings.smooth_turn_deg_per_s * .01745329252f;
+                        settings.smooth_turn_deg_per_s.Load() * .01745329252f;
                 }
             }
             if (!fly) VR::SetFreeCameraInput(0,0,0,0,false);
@@ -6037,14 +6185,21 @@ struct OpenXRPresenter::Impl {
         const VR::Vec3 forward =
             head_ok ? VR::Rotate(FromXr(head.pose).orientation, VR::Vec3{0.0f, 0.0f, -1.0f})
                     : VR::Vec3{0.0f, 0.0f, -1.0f};
-        const HandState left =
+        HandState left =
             LocateHand(actions.grip_space_left != XR_NULL_HANDLE ? actions.grip_space_left
                                                                  : actions.aim_space_left,
                        time);
-        const HandState right =
+        HandState right =
             LocateHand(actions.grip_space_right != XR_NULL_HANDLE ? actions.grip_space_right
                                                                   : actions.aim_space_right,
                        time);
+#ifdef __linux__
+        if (recover_grips) {
+            const bool usable = head_ok && session_state == XR_SESSION_STATE_FOCUSED;
+            left.RecoverSwing(swing_grips[0], time, usable && actions.grip_space_left != XR_NULL_HANDLE);
+            right.RecoverSwing(swing_grips[1], time, usable && actions.grip_space_right != XR_NULL_HANDLE);
+        }
+#endif
         GestureFrame gesture{};
         gesture.time = time;
         gesture.head_ok = head_ok;
@@ -7777,13 +7932,26 @@ struct OpenXRPresenter::Impl {
         }
     }
 
-    // The canvas (the game's grid) and its HUD behind the page: dimmed to 10% while the page is
+    // Forget only the old geometry. Submitted frames still own their bake images.
+    void ResetPagePlacement() {
+        page_surface_valid = false;
+        page_anchor_valid = false;
+        page_yaw_set = false;
+        page_piece_count = 0;
+        page_placed_logged = false;
+    }
+
+    // The canvas (the game's grid) and its HUD behind the page: dimmed to 10% while a modal page is
     // up (the game's own settings pages dim what is behind them; through the page's 70% panel
     // the grid would otherwise show). 10% as seen: the colour scale works in linear light on the
     // sRGB swapchains, so the perceived level is decoded (0.10 -> 0.010; a plain 0.1 showed the
     // grid and the HUD clusters at about 35%).
     float PageCanvasDim() const {
-        const float seen = 1.0f - 0.9f * VR::Page::Runtime::Get().Opacity();
+        const auto& page = VR::Page::Runtime::Get();
+        const float opacity = page.Opacity();
+        if (opacity <= 0.0f || !page.CoversMenu())
+            return 1.0f;
+        const float seen = 1.0f - 0.9f * opacity;
         return seen <= 0.04045f ? seen / 12.92f : std::pow((seen + 0.055f) / 1.055f, 2.4f);
     }
 
@@ -7937,9 +8105,8 @@ struct OpenXRPresenter::Impl {
         page_tick = now;
         page.Tick(dt);
         if (!page.Visible()) {
-            page_surface_valid = false;
-            page_anchor_valid = false;
-            page_yaw_set = false;
+            if (page_anchor_valid)
+                ResetPagePlacement();
             return 0;
         }
         // The newest image, staged before the lock (PreparePage): copied in now.
@@ -7959,7 +8126,7 @@ struct OpenXRPresenter::Impl {
         }
         if (page_layer.Failed()) {
             page.Close("its layer failed");
-            page_surface_valid = false;
+            ResetPagePlacement();
             return 0;
         }
         if (!page_layer.HasImage()) {
@@ -7985,7 +8152,10 @@ struct OpenXRPresenter::Impl {
         if (!page_anchor_valid) {
             return 0;
         }
-        const float deg_per_px = s.ui_dialog_em_deg / (24.0f * VR::Page::PageScale);
+        // (The co-op countdown: 0.45 of the size, its centre 24 deg below where the page would sit.)
+        const bool compact = page.Compact();
+        const float deg_per_px =
+            s.ui_dialog_em_deg / (24.0f * VR::Page::PageScale) * (compact ? 0.45f : 1.0f);
         const float w_px = static_cast<float>(page_layer.Width());
         const float h_px = static_cast<float>(page_layer.Height());
         const float width = w_px * deg_per_px / RadToDeg;
@@ -8028,7 +8198,8 @@ struct OpenXRPresenter::Impl {
             page_yaw_set = true;
         }
         const float anchor_yaw = page_yaw + page_yaw_offset;
-        const float anchor_pitch = VR::Page::PagePitch(page_pitch, page_view_pitch);
+        const float anchor_pitch = compact ? page_pitch - 24.0f / RadToDeg
+                                           : VR::Page::PagePitch(page_pitch, page_view_pitch);
         // (Left-handed play: the offset to the other side, so the page, reflected back with its
         // picture unflipped, has its frame on the anchor as in right-handed play.)
         const float yaw = anchor_yaw - (mirror_world ? -dx_px : dx_px) * deg_per_px / RadToDeg;
@@ -9286,13 +9457,14 @@ struct OpenXRPresenter::Impl {
                 stick_armed = false; // a held stick must not snap-turn when control returns
             }
         }
-        if (let_go.turn != 0 && settings.snap_turn_deg > 0.0f) {
+        const float snap_degrees = settings.snap_turn_deg.Load();
+        if (let_go.turn != 0 && snap_degrees > 0.0f) {
             // The push that let go of the lock: its snap turn, even if the stick is back already.
-            VR::AddTurn(static_cast<float>(let_go.turn) * settings.snap_turn_deg *
+            VR::AddTurn(static_cast<float>(let_go.turn) * snap_degrees *
                         (3.14159265f / 180.0f));
             stick_armed = false;
             LOG_INFO(Render_Vulkan, "VR input: snap turn {:+.0f} deg ({}, the lock let go)",
-                     static_cast<float>(let_go.turn) * settings.snap_turn_deg,
+                     static_cast<float>(let_go.turn) * snap_degrees,
                      ThumbName(TC::StickR));
         }
         if (std::abs(x) < 0.35f && std::abs(y) < 0.35f) {
@@ -9385,18 +9557,18 @@ struct OpenXRPresenter::Impl {
         } else {
             if (quick_turn_fade.phase != VR::Space::Fade::Phase::Idle) {
                 stick_armed = false; // no extra turns while the blink is in flight
-            } else if (settings.snap_turn_deg > 0.0f) {
+            } else if (snap_degrees > 0.0f) {
                 if (stick_armed && horizontal) {
-                    VR::AddTurn((x > 0 ? 1.0f : -1.0f) * settings.snap_turn_deg *
+                    VR::AddTurn((x > 0 ? 1.0f : -1.0f) * snap_degrees *
                                 (3.14159265f / 180.0f));
                     stick_armed = false;
                     LOG_INFO(Render_Vulkan, "VR input: snap turn {:+.0f} deg ({})",
-                             (x > 0 ? 1.0f : -1.0f) * settings.snap_turn_deg,
+                             (x > 0 ? 1.0f : -1.0f) * snap_degrees,
                              ThumbName(TC::StickR));
                 }
             } else if (std::abs(x) > 0.2f && std::abs(x) > std::abs(y)) {
                 // By time at each camera update (VR::SetSmoothTurnRate), not this frame's dt.
-                smooth_turn_rate = x * settings.smooth_turn_deg_per_s * (3.14159265f / 180.0f);
+                smooth_turn_rate = x * settings.smooth_turn_deg_per_s.Load() * (3.14159265f / 180.0f);
             }
             auto& turn_hand = ThumbHaptics(TC::StickR);
             if (quick_event == VR::QuickTurn::Gesture::Event::Item) {
@@ -9804,12 +9976,19 @@ struct OpenXRPresenter::Impl {
         // the same quick lean, without lean_dodge, presses nothing: the hunter is invulnerable
         // for that many ms of game time (no animation; physical evasion moves his hurtboxes as
         // before).
-        const bool iframes_active = settings.lean_iframes_ms > 0 && !settings.lean_dodge &&
-                                    !settings.seated && !settings.controls_classic;
+        // A physical counter can start with a fast hand during either gesture. Only a
+        // paid commit from either hand blocks new protection and resets both histories.
+        const bool use_commit = melee_physical && !blade_equipped;
+        const bool can_protect = !settings.seated && !settings.controls_classic &&
+                                 !in[PhysMenu] && !(use_commit && lean_attack.Blocks(input.t)) &&
+                                 VR::IsImmersive() && !VR::CinematicActive();
         VR::Lean::Input iframes_input = input;
         iframes_input.enabled =
-            iframes_active && VR::IsImmersive() && !VR::CinematicActive() && !in[PhysMenu];
+            can_protect && settings.lean_iframes_ms > 0 && !settings.lean_dodge;
+        if (use_commit) iframes_input.swing = false;
+        if (duck_space != recenter_serial) lean_iframes.Reset();
         VR::Lean::Config iframes_config = config;
+        iframes_config.max_yaw_rate = VR::Lean::ProtectionYawRate;
         const s32 split = iframes_input.enabled && melee_physical && DualSplit() && !menu_context &&
                                   !screen_context && !VR::Page::Runtime::Get().IsOpen()
                               ? melee_variation : 0;
@@ -9852,15 +10031,13 @@ struct OpenXRPresenter::Impl {
         const s32 full_ms =
             VR::DualBlades::FullLeanMs(settings.lean_iframes_ms, split != 0, blade_hit != 0);
         // The early lean: a short grant at once, extended by the full lean (lean_dodge.h EarlyMs).
-        // It takes 0.1 m/s less than the full lean (and 4.5 cm: Config's own default).
         iframes_config.early_hold_s = VR::Lean::EarlyHoldS;
         iframes_config.early_speed = VR::Lean::EarlySpeedOf(config.speed);
-        // The long lean: the full lean going on 3.3 cm further, ExtraMs more.
+        // The long lean adds ExtraMs once after another 3.5 cm.
         iframes_config.extra_dist_m = VR::Lean::ExtraDistM;
-        const VR::Lean::Output iframes_out = lean_iframes.Update(iframes_input, iframes_config,
-                                                                  split ? config.speed : 0.f);
+        const VR::Lean::Output iframes_out = lean_iframes.Update(iframes_input, iframes_config);
         const bool ordinary_full = blade_hit && iframes_out.fire && !input.swing &&
-            iframes_out.dist >= config.dist_m && lean_iframes.MetOrdinaryHold(input.t, config.hold_s);
+            iframes_out.dist >= config.dist_m && iframes_out.speed >= config.speed;
         // A lean just after a duck (a duck to the side trips both): the lean's length counted from
         // the duck's start, so a sideways duck protects as long as a lean, never longer.
         const s32 after_duck_ms =
@@ -9878,14 +10055,15 @@ struct OpenXRPresenter::Impl {
         } else if (iframes_out.early && iframes_ready()) {
             // The lean's first moment: invulnerable at once, for EarlyMs (the full lean extends it).
             const char* const name = direction(iframes_out.angle_deg);
-            dodge_side = VR::DodgeGlow::OfLean(iframes_out.angle_deg);
-            // (Never past the player's own lean_iframes_ms: a code review, 2026-11-20.)
+            // Never past the player's own lean_iframes_ms.
             const u32 early_ms = VR::DualBlades::EarlyGrantMs(
                 static_cast<u32>(std::max(settings.lean_iframes_ms, 0)), split != 0,
                 blade_hit != 0);
-            const bool granted = early_ms > 0 && VR::Bloodborne::IframesLeanGrant(early_ms, name);
+            const bool granted =
+                early_ms > 0 && VR::Bloodborne::IframesEarlyLeanGrant(early_ms, name);
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
+            lean_attack.OnGrant(granted, blade_equipped);
             iframes_early_t = input.t;
             iframes_full_until = -1.0;
             LOG_INFO(Core,
@@ -9902,6 +10080,7 @@ struct OpenXRPresenter::Impl {
             const bool granted =
                 rest > 0 && VR::Bloodborne::IframesLeanGrant(static_cast<u32>(rest), name,
                                                              blade_hit, true, ordinary_full);
+            lean_attack.OnGrant(granted, blade_equipped);
             iframes_full_until = granted ? iframes_early_t + full_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
             iframes_long_bonus_ms =
@@ -9920,6 +10099,7 @@ struct OpenXRPresenter::Impl {
             const bool granted =
                 VR::Bloodborne::IframesLeanGrant(static_cast<u32>(after_duck_ms), name, 0, true);
             iframes_full_until = granted ? iframes_granted_t + settings.lean_iframes_ms * 0.001 : -1.0;
+            lean_attack.OnGrant(granted, blade_equipped);
             iframes_granted_duck = false; // the cooldown still runs from the duck
             iframes_blade_variation = 0;
             iframes_long_bonus_ms = VR::Lean::ExtraMs;
@@ -9945,6 +10125,7 @@ struct OpenXRPresenter::Impl {
                                                  false, ordinary_full);
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
+            lean_attack.OnGrant(granted, blade_equipped);
             iframes_full_until = granted ? input.t + full_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
             iframes_long_bonus_ms =
@@ -9961,7 +10142,7 @@ struct OpenXRPresenter::Impl {
                      iframes_out.dist);
         }
 
-        // Duck i-frames (duck_iframes_ms, 145 by default; the tester 2026-10-26): a quick duck
+        // Duck i-frames (duck_iframes_ms, 160 by default): a quick duck
         // (core/vr/lean_dodge.h DuckDetector, the neck pivot: looking down moves nothing) makes
         // the hunter invulnerable for that many ms of game time, through the lean's grant and its
         // cooldown. With lean_dodge too (a duck is no dodge).
@@ -9971,19 +10152,19 @@ struct OpenXRPresenter::Impl {
         }
         VR::Lean::DuckInput duck_input{};
         duck_input.t = input.t;
-        duck_input.enabled = settings.duck_iframes_ms > 0 && !settings.seated &&
-                             !settings.controls_classic && VR::IsImmersive() &&
-                             !VR::CinematicActive() && !in[PhysMenu];
+        duck_input.enabled = can_protect && settings.duck_iframes_ms > 0;
         duck_input.neck_ok = gesture.head_ok;
         const auto& hp = gesture.head_position;
         const auto& hq = gesture.head_orientation;
         duck_input.neck_y =
             VR::VialZones::NeckFromEye({hp.x, hp.y, hp.z}, {hq.x, hq.y, hq.z, hq.w}).y;
-        // A swing: an attack measured or just sent, or the weapon hand itself fast. Not the hand's
-        // speed against the head (the lean's): a duck takes the head away from still hands.
-        const float hand_world =
-            right.valid ? std::hypot(right.velocity.x, right.velocity.y, right.velocity.z) : 0.0f;
-        duck_input.swing = melee.Pending() || since_attack < 0.35f || hand_world > 2.5f;
+        if (duck_input.enabled && !use_commit) {
+            // Use world speed here: ducking moves the head away from stationary hands.
+            const bool fast = right.valid &&
+                std::hypot(right.velocity.x, right.velocity.y, right.velocity.z) > 2.5f;
+            duck_input.swing = VR::DualBlades::SwingBlocksLean(
+                blade_equipped, blade_follow, melee.Pending() || fast, since_attack);
+        }
         VR::Lean::DuckConfig duck_config{};
         duck_config.speed = settings.duck_speed;
         const VR::Lean::DuckOutput duck_out = duck_iframes.Update(duck_input, duck_config);
@@ -9997,7 +10178,8 @@ struct OpenXRPresenter::Impl {
             const bool granted =
                 VR::Bloodborne::IframesDuckGrant(static_cast<u32>(settings.duck_iframes_ms));
             iframes_granted_t = input.t;
-            iframes_granted_duck = true;
+            lean_attack.OnGrant(granted, blade_equipped);
+            iframes_granted_duck = granted;
             iframes_early_t = -1.0;
             iframes_full_until = -1.0;
             LOG_INFO(Core, "VR lean: I-FRAMES {} ms duck | neck {:.2f} m/s down, {:.2f} m{}",
@@ -10068,6 +10250,7 @@ struct OpenXRPresenter::Impl {
                 vial_time = 0.0f;
                 vial_reach_age = 10.0f;
                 vial_gate.Reset();
+                vial_partner_gate.Reset();
                 vial_belt = !x_arm;
                 vial_grip_hold.Reset();
                 if (vial_belt && grip_release >= 0.0f)
@@ -10182,6 +10365,24 @@ struct OpenXRPresenter::Impl {
         } else if (r.stab) {
             LogVialStab("VR inject: STAB", r.hit);
             InjectVial(r.hit.label);
+            return;
+        }
+        // A co-op partner's body (the user, 2026-12-14: one partner heals another with a vial, or
+        // takes 5 s off his countdown when he is down): the same stab, into him.
+        if (vial_partner_token != contact.partner_token) {
+            vial_partner_gate.Reset(); // never carry a stroke across a change of hunter
+            vial_partner_token = contact.partner_token;
+        }
+        VR::VialContact::Sample partner_contact = contact;
+        partner_contact.body = contact.partner;
+        const auto rp = vial_partner_gate.Update(partner_contact, contact_now, recenter_serial,
+            contact.partner.valid && VR::Body::IsTracked(grip_left_located), false,
+            VR::GetSettings().vial_zone_scale);
+        if (rp.stab && vial_time < stab_grace) {
+            vial_partner_gate.Unfire();
+        } else if (rp.stab) {
+            LogVialStab("VR inject: STAB into the partner", rp.hit);
+            GiveVial(contact.partner_down, contact.partner_full, contact.partner_token);
         }
     }
 
@@ -10344,6 +10545,7 @@ struct OpenXRPresenter::Impl {
         vial_armed = false;
         vial_grip_hold.Reset();
         vial_gate.Reset();
+        vial_partner_gate.Reset();
         vial_reach_age = 10.0f;
         haptics[0].sustain = 0.0f;
     }
@@ -13119,8 +13321,24 @@ struct OpenXRPresenter::Impl {
         return game;
     }
 
-    void InjectVial(const char* zone) {
+    // The vial into a co-op partner: the injection's request with the gift word (coop_down.h), the
+    // same plunge, THUMP and draining vial when the game took it; a partner at full HP is refused
+    // here (the vial would only be lost), as is one down in a boss fight (down until it falls).
+    void GiveVial(bool down, bool full, u64 token) {
+        if (!token) return;
+        if (full) { // (partner_full: full HP, or down in a boss fight)
+            DisarmVial();
+            inject_zone = "partner";
+            inject_give = true;
+            FinishInject(VR::InjectResult::FullHp);
+            return;
+        }
+        InjectVial(down ? "partner (down)" : "partner", token);
+    }
+
+    void InjectVial(const char* zone, u64 partner_token = 0) {
         DisarmVial();
+        inject_give = partner_token != 0;
         inject_zone = zone;
         inject_wait = 0.0f;
         // Before the request, so an immediate Busy shows as the plunge and the refusal shake.
@@ -13132,7 +13350,7 @@ struct OpenXRPresenter::Impl {
             return;
         }
         inject_hold = VR::GetSettings().vial_inject_hold_s; // the game's vial stays at the wrist
-        if (!VR::RequestInject()) {
+        if (!VR::RequestInject(partner_token)) {
             FinishInject(VR::InjectResult::Busy);
             return;
         }
@@ -13165,8 +13383,10 @@ struct OpenXRPresenter::Impl {
         const bool healed =
             result == VR::InjectResult::Healed || result == VR::InjectResult::DryRun;
         vial_events |= healed ? VrOverlay::VialEventInjectHealed : VrOverlay::VialEventInjectDenied;
-        if (healed) {
+        if (healed && !inject_give) {
             heal_trigger = "injection"; // the heal vignette (DrawOverlay)
+        }
+        if (healed) {
             vial_rearm_wait = VialRearmS; // X's next vial waits (UpdateVial); the pouch's does not
             haptics[0].Play(InjectThump(InjectThumpStab));
             haptics[1].Play(InjectThump(InjectThumpOther));
@@ -15294,6 +15514,10 @@ struct OpenXRPresenter::Impl {
             physical_right.position = {h.p.x,h.p.y,h.p.z};
             physical_right.orientation = {h.q.x,h.q.y,h.q.z,h.q.w};
             physical_right.velocity = {h.v.x,h.v.y,h.v.z};
+#ifdef __linux__
+            if (physical_right.estimated_swing && h.velocity_valid)
+                physical_right.swing_velocity = physical_right.velocity;
+#endif
             physical_right.angular = {h.w.x,h.w.y,h.w.z};
             physical_right.angular_valid = h.angular_valid;
         }
@@ -15525,9 +15749,10 @@ struct OpenXRPresenter::Impl {
         input.ori_valid = right.orientation_valid;
         input.q = {right.orientation.x, right.orientation.y, right.orientation.z,
                    right.orientation.w};
-        input.pos_valid = right.valid;
+        const auto& swing_hand = right.ForSwing();
+        input.pos_valid = swing_hand.valid;
         input.p = {right.position.x, right.position.y, right.position.z};
-        input.v = {right.velocity.x, right.velocity.y, right.velocity.z};
+        input.v = {swing_hand.velocity.x, swing_hand.velocity.y, swing_hand.velocity.z};
         if (two_hand_combat) {
             const auto& blade = two_hand_intent_blade;
             input.pos_valid = input.ori_valid = two_hand_intent_blade.valid &&
@@ -15626,7 +15851,7 @@ struct OpenXRPresenter::Impl {
                 VR::Melee::GetMeleeSettings().haptics,
             two_hand_blade.speed, dt, two_settings.swing_hum);
         UpdateWeaponHum(physical, RightTipSpeed(physical_right, physical_gesture, config), dt);
-        UpdateLeftMelee(left, gesture, config,
+        UpdateLeftMelee(left.ForSwing(), gesture, config,
                         physical && left_swings && !chikage_hand_held && !physical_lever_out.owns_grip[0], dt);
         if (!physical) {
             UpdateBladeShots(physical_right, physical_gesture, trigger, blade_shot, swings, dt); // (its end)
@@ -15657,7 +15882,7 @@ struct OpenXRPresenter::Impl {
                 arm_owns, physical_right.valid && bow_trigger_active[1] && std::isfinite(body_analog[1]),
                 latch_trigger_r.on, trigger);
             UpdatePhysicalMelee(
-                physical_right, physical_gesture, out, config,
+                physical_right.ForSwing(), physical_gesture, out, config,
                 swings &&
                     !(stake_melee && trigger && !discharge &&
                       !(melee_window.Current().open && melee_window.Current().powered)),
@@ -15984,7 +16209,7 @@ struct OpenXRPresenter::Impl {
         ti.stroke_live = melee_left.StrokeLive();
         ti.stroke = melee_left.CurrentStroke();
         ti.cocked = melee_left.CurrentCocked();
-        ti.hand_tracked = input.pos_valid && input.head_ok;
+        ti.hand_tracked = left.Measured() && input.head_ok;
         ti.stroke_hand_lost = melee_left.CurrentHandLost();
         ti.result_hand_lost = out.stats.travel_est;
         ti.recovery = melee_left.Recovery();
@@ -16058,6 +16283,7 @@ struct OpenXRPresenter::Impl {
             PublishMeleeWindowNow(); // the right swing it starved is paid now
         }
         if (!counter) {
+            if (to.BlocksLean(w)) CommittedLeanAttack(gesture);
             // (Tuning the counter-motion window: a left swing kept soon after a right one.)
             const M::Window& rw = melee_window.Current();
             const s64 after_right = melee_left_open_ns - melee_open_ns;
@@ -16110,6 +16336,17 @@ struct OpenXRPresenter::Impl {
                  melee_open_ns <= melee_left_open_ns ? "before" : "after",
                  paid ? "; its charge pays the right swing" : "");
         return true;
+    }
+
+    void CommittedLeanAttack(const GestureFrame& gesture) {
+        const double now = static_cast<double>(gesture.time) * 1e-9;
+        const bool keep = lean_attack.ordinary && VR::GetSettings().dodge_attack_iframes;
+        if (lean_attack.Commit(now, keep)) {
+            VR::Bloodborne::IframesCutLean();
+            // The same duck cannot resume as a sideways lean. Keep its cooldown timestamp.
+            iframes_granted_duck = false;
+            iframes_early_t = iframes_full_until = -1.0;
+        }
     }
 
     bool LeanBladeEquipped() const {
@@ -18410,7 +18647,7 @@ struct OpenXRPresenter::Impl {
         ti.heavy_speed = melee_heavy_speed;
         ti.stroke_hand_peak = melee.CurrentHandPeak();
         ti.stroke_hand_lost = melee.CurrentHandLost();
-        ti.hand_tracked = right.valid && gesture.head_ok;
+        ti.hand_tracked = right.Measured() && gesture.head_ok;
         ti.result_hand_lost = out.stats.travel_est;
         ti.fired_hand_peak = out.fired ? out.stats.vpeak : 0.0f;
         ti.armed_speed = melee_armed_speed;
@@ -18815,6 +19052,7 @@ struct OpenXRPresenter::Impl {
                 to.paid_late = true;
             }
         }
+        if (to.BlocksLean(w)) CommittedLeanAttack(gesture);
         if (to.charge_full && ti.top == M::MoveKind::Charged) {
             // Fully charged: its ring (core/vr/charge_audio.h), with vibration on or off.
             VR::ChargeAudio::Play(now);
@@ -19570,11 +19808,9 @@ struct OpenXRPresenter::Impl {
             }
             return overlay.HeadPose(out);
         };
-        // The dodge glow (dodge_glow, core/vr/dodge_glow.h): while the game confirms a lean's or a
-        // duck's protection (the early stage too), a blue glow at the edge of the view on the side
-        // the head went, whatever the hunter holds. dodge_glow=0: only the split blades show
-        // theirs. An earned blade lean glows stronger. One vignette, and nothing at all while no
-        // dodge protects.
+        // While the game confirms protection from a full or extended lean or a duck,
+        // show a blue glow on the side the head went, whatever the hunter holds.
+        // With dodge_glow=0 only the split blades show their glow. An earned lean is brighter.
         namespace DG = VR::DodgeGlow;
         bool glow_earned = false;
         float glow = heal_here && DG::Shown(s.dodge_glow, DualSplit())
@@ -19880,8 +20116,7 @@ struct OpenXRPresenter::Impl {
         // also waits for Submit when the eyes can carry the overlay; other paths record here.
         overlay_deferred = dibr_optical_overlay_pending ||
                           (s.overlay_compose_eyes && content_immersive && !panel_shown &&
-                           !late_enabled.load() && !native_turn_on && content[0].native &&
-                           !compose_failed &&
+                           !late_enabled.load() && content[0].native && !compose_failed &&
                            overlay_in_eye.IsActive());
         if (!overlay_deferred) {
             if (shown_edges_baked) {
@@ -21110,12 +21345,56 @@ struct OpenXRPresenter::Impl {
         late_pose_ns = 0;
         s64 image_tick_ns = 0;
 
+        // Keep smooth-mode A/B toggles warm. Snap mode retires both sides,
+        // even if an override or the saved preference still requests smoothing.
+        if (native_turn_on &&
+            (native_turn_retiring || VR::GetSettings().snap_turn_deg.Load() != 0.0f)) {
+            const Common::Log::DeferScope log_defer;
+            std::scoped_lock lk{Scheduler::submit_mutex, xr_mutex};
+            if (!late_stopped) {
+                // Finish this transition even if the user changes back during
+                // a busy refresh. No new captures may prolong the drain.
+                native_turn_retiring = true;
+                VrNativeTurn::Suspend();
+                const VrXrQueue::Lock queue_lock{xrq};
+                if (late->PollNativeIdle()) {
+                    // A failed runtime or lost device must stay disabled.
+                    if (late->IsActive())
+                        pending_native_turn = native_turn_format;
+                    late.reset();
+                    native_turn_on = native_turn_retiring = late_motion_on = false;
+                    native_turn_stats = {};
+                    native_probe = {};
+                    native_turn_shown.reset();
+                    for (auto& frame : dibr_queue)
+                        frame.native_turn.reset();
+                    // dibr_recording belongs to the GPU thread. Its capture may
+                    // arrive later, so reject old epochs at consumption as well.
+                    VrNativeTurn::RequestRetirement();
+                    LOG_INFO(Render_Vulkan, "VR native turn: retiring captures");
+                }
+            }
+        } else if (pending_native_turn &&
+                   (native_build.Busy() ||
+                    (VR::NativeTurn::SessionOptions().Requested(VR::GetSettings()) &&
+                     VrNativeTurn::CanStart()))) {
+            const Common::Log::DeferScope log_defer;
+            std::scoped_lock lk{xr_mutex};
+            PrepareNativeTurn();
+        }
         WaitForStereoGpu();
         if (session_state == XR_SESSION_STATE_FOCUSED &&
-            (late_enabled.load(std::memory_order_relaxed) || native_turn_on)) {
-            late.BeginFrame(); // its swapchain image (1 ms at most), before the locks
+            (late_enabled.load(std::memory_order_relaxed) ||
+             (native_turn_on && VrNativeTurn::Enabled()))) {
+            late->BeginFrame(); // its swapchain image (1 ms at most), before the locks
+            // A failed pre-wait disables the consumer before RenderNative can run.
+            // Stop producing captures too. A transient timeout leaves it active.
+            if (native_turn_on && !late->IsActive())
+                VrNativeTurn::Stop();
         }
         const bool late_probe_frame = late_probe; // a frame without the late warp's pair
+        bool native_warped = false;
+        bool native_probe_frame = false;
         bool late_used = false;
         PreparePage(); // the VR page's newest image staged, before the locks
         if (base.on) {
@@ -21275,9 +21554,6 @@ struct OpenXRPresenter::Impl {
                     late_trace.reset();
                     game_lock.unlock();
                 }
-                if (!late_used) {
-                    ++latency.unwarped;
-                }
                 image_tick_ns = content[0].source.tick_ns;
                 for (u32 i = 0; i < 2 && !late_used; ++i) {
                     views[i].pose = content[i].pose;
@@ -21286,7 +21562,14 @@ struct OpenXRPresenter::Impl {
                     views[i].subImage.imageRect = content[i].projection.rect;
                 }
                 if (!late_used) {
-                    NativeTurnFollow(frame_state, views);
+                    // Only a real, focused native pair can confirm a rejection. A loading
+                    // screen, fade or menu without the world tells us nothing about the warp.
+                    native_probe_frame = native_turn_on && native_probe.probe &&
+                                         content[0].native && content[1].native &&
+                                         session_state == XR_SESSION_STATE_FOCUSED;
+                    native_warped = native_turn_on && !native_probe.probe && !ui_probe_frame &&
+                                    !overlay_probe && !depth_probe && NativeTurnFollow(frame_state, views);
+                    if (!native_warped) ++latency.unwarped;
                 }
                 const EyeSource& optical_source = content[0].source;
                 const bool dibr_optical = content[0].dibr && content[1].dibr &&
@@ -21312,7 +21595,7 @@ struct OpenXRPresenter::Impl {
                                               whole.offset.x, whole.extent.width);
                     }
                 }
-                if (!late_used && content[0].depth_swapchain >= 0 &&
+                if (!late_used && !native_warped && content[0].depth_swapchain >= 0 &&
                     content[1].depth_swapchain >= 0 &&
                     !depth_disabled.load(std::memory_order_relaxed) && !depth_probe &&
                     !dibr_optical) {
@@ -21344,7 +21627,7 @@ struct OpenXRPresenter::Impl {
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
                 // The game's UI on its own layers over the live world.
                 UpdateUiPlacement(last_head);
-                if (!shown_ui_composed || late_used) {
+                if (!shown_ui_composed || late_used || native_warped) {
                     ui_layers = BuildUiLayers(ui_storage, brightness, layers, layer_count);
                 }
             } else if (screen_valid) {
@@ -21397,7 +21680,7 @@ struct OpenXRPresenter::Impl {
             LockTrace::Phase phase{"page layers"};
             // The eye pair shown carries the page (ComposeAdoptedUi) while eyes are what shows.
             const bool page_baked = !live_page && shown_page_composed && content_immersive &&
-                                    !panel && !late_used && content[0].valid && content[1].valid;
+                                    !panel && !late_used && !native_warped && content[0].valid && content[1].valid;
             page_added =
                 BuildPageLayers(page_storage, page_brightness, layers, layer_count, page_baked);
             NotePageDiag(page_baked ? 2u : page_added, layer_count);
@@ -21417,7 +21700,7 @@ struct OpenXRPresenter::Impl {
         {
             LockTrace::Phase phase{"overlay submit"};
             const bool composed = !live_page && shown_overlay_composed && content_immersive &&
-                                  !panel && !late_used;
+                                  !panel && !late_used && !native_warped;
             if (!composed) {
                 if (dibr_optical_overlay_pending && dibr_optical_source) {
                     const auto& source = *dibr_optical_source;
@@ -21448,7 +21731,7 @@ struct OpenXRPresenter::Impl {
         // without the eyes: the virtual screen, a menu panel without the world, a fade's black
         // (the overlay's rule above counted the content layers only: no controllers in a black
         // hold), the time before the first image. After a lost device, the base layer alone. A
-        // probe (a frame with it was rejected: VrXrLayers::BaseProbe) is the next frame that would
+        // probe (a frame with it was rejected: VrXrLayers::LayerProbe) is the next frame that would
         // have it, sent without it.
         bool base_submitted = false;
         bool base_probe_frame = false;
@@ -21461,6 +21744,8 @@ struct OpenXRPresenter::Impl {
                 ui_layers = 0;
                 depth_chained = false;
                 late_used = false;
+                native_warped = false;
+                native_probe_frame = false;
                 page_added = 0;
                 submitted_page_revision = 0;
             }
@@ -21590,7 +21875,7 @@ struct OpenXRPresenter::Impl {
                 std::scoped_lock lk{warp_done_mutex};
                 if (warp_done_queue.size() < 64) {
                     warp_done_queue.push_back(
-                        {late.LastDoneValue(), SteadyNs(),
+                        {late->LastDoneValue(), SteadyNs(),
                          XrToSteady(end_info.displayTime)});
                 }
             }
@@ -21625,13 +21910,31 @@ struct OpenXRPresenter::Impl {
                 ui_strikes = 0;
             }
         }
+        // A skipped or rejected submission breaks continuity. Never bring an
+        // old correction back after a probe, pause, menu or tracking change.
+        if (native_advance != 0.0f && (!accepted || !stereo_submitted || !native_warped))
+            native_advance = 0.0f;
+        if (native_probe_frame && stereo_submitted) {
+            // A failed ordinary pair clears the streak and still reaches the UI/depth/
+            // overlay probes below. Never blame a single rejected composition on the warp.
+            const auto verdict = native_probe.Probed(accepted);
+            if (verdict == VrXrLayers::LayerProbe::Verdict::Off) {
+                late->Disable("two native turn rejections with accepted ordinary pairs");
+                VrNativeTurn::Stop();
+                native_turn_retiring = true;
+            } else if (accepted) {
+                LOG_WARNING(Render_Vulkan, "VR native turn: ordinary pair accepted, retrying warp");
+            }
+        } else if (native_warped && accepted) {
+            native_probe.Accepted();
+        }
         if (late_probe_frame) {
             // The frame with the game-rate pair after a rejected one with the late warp's: accepted
             // twice in a row (no accepted late frame in between) and the late warp is off for the
             // session; rejected too, the late warp was not the cause.
             late_probe = false;
             if (XR_SUCCEEDED(end) && ++late_strikes >= 2) {
-                late.Disable(fmt::format("xrEndFrame rejected its frames twice ({}) and accepted "
+                late->Disable(fmt::format("xrEndFrame rejected its frames twice ({}) and accepted "
                                          "the game-rate pair",
                                          late_reject_code));
                 late_enabled.store(false);
@@ -21693,7 +21996,7 @@ struct OpenXRPresenter::Impl {
             // without the eyes as without it (the runtime's void around them); rejected too, the
             // base layer was not the cause (the overlay gets its probe, as after the depth's).
             switch (base.probe.Probed(XR_SUCCEEDED(end))) {
-            case VrXrLayers::BaseProbe::Verdict::Off:
+            case VrXrLayers::LayerProbe::Verdict::Off:
                 base.on = false;
                 LOG_ERROR(Render_Vulkan,
                           "VR base layer: xrEndFrame rejected the frames with it twice ({}) and "
@@ -21701,22 +22004,24 @@ struct OpenXRPresenter::Impl {
                           "eyes as without it)",
                           base.reject_code);
                 break;
-            case VrXrLayers::BaseProbe::Verdict::Again:
+            case VrXrLayers::LayerProbe::Verdict::Again:
                 LOG_WARNING(Render_Vulkan,
                             "VR base layer: xrEndFrame rejected a frame with it ({}) and accepted "
                             "the next without it; tried again",
                             base.reject_code);
                 break;
-            case VrXrLayers::BaseProbe::Verdict::NotCause:
+            case VrXrLayers::LayerProbe::Verdict::NotCause:
                 if (overlay_layer != nullptr && !IsLoss(end) && !IsTimeError(end)) {
                     overlay_probe = true;
                     overlay_reject_code = static_cast<s32>(end);
                 }
                 break;
             }
+        } else if (XR_FAILED(end) && native_warped && !IsLoss(end) && !IsSessionState(end)) {
+            // Probe the projection first. A busy GPU can skip the next warp even on
+            // a steady turn, making a simultaneous UI probe falsely blame the HUD.
+            native_probe.Rejected();
         } else if (XR_FAILED(end) && ui_layers != 0 && !IsLoss(end) && !IsSessionState(end)) {
-            // The UI layers are the newest: blamed first, with a probe (the next frame goes
-            // without them).
             ui_probe = true;
             ui_reject_code = static_cast<s32>(end);
         } else if (XR_FAILED(end) && late_used && !IsLoss(end) && !IsSessionState(end)) {
@@ -21915,7 +22220,7 @@ struct OpenXRPresenter::Impl {
             eye.waited = true;
         }
         xrq.GameWaitsForRuntime(eye.acquire_value); // own queue only (submit_mutex held)
-        return true;
+        return xrq.Ordered();
     }
 
     // The runtime's own queue (VrXrQueue::Own), the XR queue's lock held: the next image of
@@ -22418,7 +22723,7 @@ struct OpenXRPresenter::Impl {
                         present_eye_transform.Init(instance.GetDevice(), instance.GetAllocator());
                     }
                     if (!present_eye_transform.PrepareCopy(i, false, eyes.extent[i],
-                                                           destinations[i].extent, &present_gpu)) {
+                                                           destinations[i].extent, present_gpu)) {
                         return false; // Keep the last complete pair.
                     }
                 }
@@ -22633,6 +22938,8 @@ struct OpenXRPresenter::Impl {
             } else {
                 xrq.RuntimeWaitsForGame();
             }
+            if (!xrq.Ordered())
+                return; // leave the images acquired, never publish an unordered write
         }
         const XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         // The frame's UI (CopyUiFrame) is released first: it never stays acquired.
@@ -23340,7 +23647,7 @@ struct OpenXRPresenter::Impl {
     }
 
     bool RecordStereoCopy(vk::CommandBuffer cmdbuf, const OpenXRPresenter::StereoEyes& eyes,
-                          const VR::FrameTag& tag) {
+                          const VR::FrameTag& tag, MasterSemaphore& draw_gpu) {
         if (!ready || !tag.valid || !StereoCopyEnabled() || !accepting_frames.load()) {
             return false;
         }
@@ -23354,9 +23661,15 @@ struct OpenXRPresenter::Impl {
         bool turn = correction_requested && !correction_delegated;
         if (turn && !eye_cant.Ready() && !eye_cant_tried) {
             eye_cant_tried = true;
-            eye_cant.Init(instance.GetDevice(), instance.GetAllocator(), mirror_world);
+            eye_cant.Init(instance.GetDevice(), instance.GetAllocator(), mirror_world, eyes.native);
         }
         turn = turn && eye_cant.Ready();
+        const auto& record = tag.record;
+        std::array<vk::Extent2D, 2> corrected{};
+        std::array<XrFovf, 2> located{};
+        // Never use a sampled-only native view as a DIBR storage view or vice versa.
+        const auto inputs = eyes.native == eye_cant.SampledSource() ? eyes.view
+                                                                   : std::array<vk::ImageView, 2>{};
         for (u32 i = 0; i < 2; ++i) {
             // The eye images are the crops, or (eye_upscale) larger, never with depth.
             const vk::Extent2D crop = eyes.crop[i].rect.extent;
@@ -23368,6 +23681,17 @@ struct OpenXRPresenter::Impl {
                     crop.width, crop.height, bool(eyes.depth_buffer));
                 return false;
             }
+        }
+        // Prepare both eyes together before acquiring either swapchain.
+        for (u32 i = 0; turn && i < 2; ++i) {
+            const auto& f = eyes.crop[i].fov;
+            const auto& lf = record.eye_located_fov[i];
+            located[i] = {lf.angle_left, lf.angle_right, lf.angle_up, lf.angle_down};
+            const auto size = VrEyeCant::Extent(located[i],
+                {f.angle_left, f.angle_right, f.angle_up, f.angle_down}, eyes.extent[i]);
+            corrected[i] = {std::min(size.width, eyes.extent[i].width),
+                            std::min(size.height, eyes.extent[i].height)};
+            turn = eye_cant.PrepareCopy(i, bool(inputs[i]), eyes.extent[i], corrected[i], draw_gpu);
         }
         CopyTimer timer{*this};
         u32 pair = 0;
@@ -23458,7 +23782,8 @@ struct OpenXRPresenter::Impl {
             dibr_recording.depth = with_depth;
             dibr_recording.ui_set = false;
             dibr_recording.ui = {};
-            dibr_recording.compose = eyes.native && !late_enabled.load() && !native_turn_on &&
+            // The game UI and overlay stay separate only on pairs we may turn.
+            dibr_recording.compose = eyes.native && !late_enabled.load() && !eyes.native_turn &&
                 (VR::GetSettings().ui_compose_eyes || VR::GetSettings().overlay_compose_eyes);
         }
 
@@ -23509,7 +23834,6 @@ struct OpenXRPresenter::Impl {
             .imageMemoryBarrierCount = static_cast<u32>(pre.size()),
             .pImageMemoryBarriers = pre.data(),
         });
-        const auto& record = tag.record;
         DibrFrame& frame = dibr_recording;
         frame.pair = pair;
         frame.seq = tag.seq;
@@ -23522,23 +23846,13 @@ struct OpenXRPresenter::Impl {
             const XrFovf fov{eyes.crop[i].fov.angle_left, eyes.crop[i].fov.angle_right,
                              eyes.crop[i].fov.angle_up, eyes.crop[i].fov.angle_down};
             if (turn) {
-                // The eye's own view at its parallel image's density (it fits that image's
-                // swapchain: a turned eye's located FOV spans less than its cover).
-                const VR::Fov& lf = record.eye_located_fov[i];
-                const XrFovf located{lf.angle_left, lf.angle_right, lf.angle_up, lf.angle_down};
-                const vk::Extent2D size = VrEyeCant::Extent(located, fov, eyes.extent[i]);
-                const vk::Extent2D out{std::min(size.width, eyes.extent[i].width),
-                                       std::min(size.height, eyes.extent[i].height)};
                 const VR::Quat& q = record.eye_cant[i];
-                turned[i] = eye_cant.TurnCopy(cmdbuf, i, eyes.image[i], eyes.view[i],
-                                              eyes.extent[i], fov, xr_images[i], out, located,
-                                              {q.x, q.y, q.z, q.w});
-                if (turned[i]) {
-                    frame.projections[i] = {located,
-                                            {{0, 0},
-                                             {static_cast<s32>(out.width),
-                                              static_cast<s32>(out.height)}}};
-                }
+                eye_cant.RecordPreparedCopy(cmdbuf, i, eyes.image[i], inputs[i], eyes.extent[i],
+                                            fov, xr_images[i], corrected[i], located[i],
+                                            {q.x, q.y, q.z, q.w});
+                turned[i] = true;
+                frame.projections[i] = {located[i], {{0, 0}, {static_cast<s32>(corrected[i].width),
+                                                             static_cast<s32>(corrected[i].height)}}};
             }
             if (!turned[i] && flip) {
                 // Left-handed play: the eye flipped left to right on its way in, at the cost of
@@ -23643,7 +23957,12 @@ struct OpenXRPresenter::Impl {
                                    turned[0], turned[1], correction_requested && correction_delegated);
         }
         frame.late = eyes.late;
-        frame.native_turn_slot = eyes.native_turn_slot;
+        // Keep the parallel capture only if both eyes agree on the correction.
+        // Latch what was actually recorded, even if settings change before display.
+        frame.native_canted = turned[0] && turned[1];
+        const bool can_warp = eyes.native && !frame.depth &&
+                              (!correction_requested || frame.native_canted);
+        frame.native_turn = can_warp ? eyes.native_turn : nullptr;
         frame.record = record;
         frame.render_crops = render_crops;
         frame.flip_record = tag.flip_record;
@@ -23794,6 +24113,7 @@ struct OpenXRPresenter::Impl {
             }
             frame.valid = false;
             if (!released) {
+                frame.native_turn.reset();
                 return;
             }
             frame.source.publish_ns = now;
@@ -23809,6 +24129,7 @@ struct OpenXRPresenter::Impl {
                             1);
             }
             dibr_queue[dibr_queued] = frame;
+            frame.native_turn.reset();
             dibr_queue[dibr_queued].valid = true;
             ++dibr_queued;
             if (waiting_for_stereo_publish) {
@@ -24076,7 +24397,13 @@ struct OpenXRPresenter::Impl {
                      r.head_time);
         }
         late_shown = adopted.late;
-        native_turn_shown = adopted.native_turn_slot;
+        native_canted_shown = adopted.native_canted;
+        // A GPU-thread recording can finish after the previous warp was
+        // retired. Never retain its image handles across a restart.
+        if (adopted.native_turn && (!native_turn_on || !VrNativeTurn::Current(*adopted.native_turn)))
+            adopted.native_turn.reset();
+        native_advance = 0.0f;
+        native_turn_shown = std::move(adopted.native_turn);
         late_shown_record = adopted.record;
         late_shown_crops = adopted.render_crops;
         late_shown_serial = source.serial;
@@ -24113,6 +24440,8 @@ struct OpenXRPresenter::Impl {
             std::scoped_lock game_lock{Scheduler::submit_mutex}; // its signal is a game submit
             xrq.RuntimeWaitsForGame();
         }
+        if (!xrq.Ordered())
+            return false;
         VrXrQueue::AcquireBatch batch{xrq};
         bool eyes = true;
         for (u32 i = 0; i < 2; ++i) {
@@ -24172,6 +24501,7 @@ struct OpenXRPresenter::Impl {
         }
         dibr_queued -= count;
         for (u32 i = dibr_queued; i < dibr_queue.size(); ++i) {
+            dibr_queue[i].native_turn.reset();
             dibr_queue[i].valid = false;
         }
     }
@@ -24194,17 +24524,6 @@ struct OpenXRPresenter::Impl {
             busy |= 1u << late_shown.slot;
         }
         late_busy.store(busy, std::memory_order_release);
-        // The native turn warp's slots the same way (vr_native_turn.h).
-        u32 native_busy = 0;
-        for (u32 i = 0; i < dibr_queued; ++i) {
-            if (dibr_queue[i].native_turn_slot >= 0) {
-                native_busy |= 1u << dibr_queue[i].native_turn_slot;
-            }
-        }
-        if (native_turn_shown >= 0) {
-            native_busy |= 1u << native_turn_shown;
-        }
-        VrNativeTurn::SetBusy(native_busy);
     }
 
     // Frame thread, Submit (both locks held), the eye layer about to show the adopted DIBR pair:
@@ -24216,7 +24535,7 @@ struct OpenXRPresenter::Impl {
     //   first-person eye forward of the record), so the next game frame lands where the warp put
     //   the world. The eyes: V's orientation, the warp's baseline along V's own right axis.
     bool LateWarp(const XrFrameState& fs, std::array<XrCompositionLayerProjectionView, 2>& views) {
-        if (!late_enabled.load(std::memory_order_relaxed) || late_stopped || !late.IsActive()) {
+        if (!late_enabled.load(std::memory_order_relaxed) || late_stopped || !late->IsActive()) {
             VR::SetEyeTaaAccumulating(false);
             VR::SetLateWarpAvailable(false); // render_pitch_bias_deg off: nothing would undo it
             return false;
@@ -24250,7 +24569,7 @@ struct OpenXRPresenter::Impl {
         if (XR_FAILED(xrLocateSpace(view_space, local_space, fs.predictedDisplayTime, &head)) ||
             (head.locationFlags & needed) != needed) {
             ++st.no_head;
-            return late.Reuse(views, recenter_serial);
+            return late->Reuse(views, recenter_serial);
         }
         if (mirror_world) {
             VrMirrorXr::Located(head); // the head at display time, in the mirror
@@ -24494,7 +24813,7 @@ struct OpenXRPresenter::Impl {
         NoteLateRoom(src.motion ? src.world.rsv : src.reprojection.rsv, rest, src.fovs,
                      late_shown.camera.vfov, late_shown.camera.aspect);
         src.vignettes = warp_vignettes; // vignette_in_warp: DrawOverlay's for this frame
-        if (!late.Render(src, views)) {
+        if (!late->Render(src, views)) {
             ++st.failed;
             VR::SetEyeTaaAccumulating(false);
             VR::SetLateWarpAvailable(false);
@@ -24502,11 +24821,11 @@ struct OpenXRPresenter::Impl {
         }
         // render_pitch_bias_deg may apply: the late warp shows the eyes and undoes it.
         VR::SetLateWarpAvailable(true);
-        late_vignettes_ok = late.VignettesPossible();
+        late_vignettes_ok = late->VignettesPossible();
         // The camera's sub-pixel jitter (eye_taa_jitter) follows: only while the eyes accumulate
         // with the world standing still (eye_taa_follow keeps a history while walking too, but not
         // on the body, held items and the near field: the jitter would show raw there).
-        VR::SetEyeTaaAccumulating(late.TaaAccumulatingStill());
+        VR::SetEyeTaaAccumulating(late->TaaAccumulatingStill());
         late_pose_ns = pose_ns;
         return true;
     }
@@ -24594,10 +24913,21 @@ struct OpenXRPresenter::Impl {
 
     // Every 5 s with the VR perf line.
     void LogLateWarp(double seconds) {
-        if (!late.IsActive()) {
+        if (!late || !late->IsActive()) {
             return;
         }
-        const VrLateWarp::Stats t = late.TakeStats();
+        const VrLateWarp::Stats t = late->TakeStats();
+        if (native_turn_on) {
+            const auto s = std::exchange(native_turn_stats, NativeTurnStats{});
+            LOG_INFO(Render_Vulkan,
+                     "VR native turn: {} of {} turns warped, missing {}, size {}, busy {}, "
+                     "timeout {}, canted {}, held boxes L/R {}/{}, capture images {:.1f} MiB, "
+                     "fits {}, subpixel skips {}",
+                     s.warped, s.attempted, s.no_capture, s.size_mismatch, t.gpu_late,
+                     t.wait_timeouts, t.canted, s.held[0], s.held[1],
+                     VrNativeTurn::CaptureBytes() / 1048576.0, s.fits, s.subpixel);
+            return;
+        }
         const LateStats st = std::exchange(late_stats, LateStats{});
         LogLateRoom();
         if (st.frames == 0 && t.rendered == 0) {
@@ -24717,8 +25047,7 @@ struct OpenXRPresenter::Impl {
     // menu), 4 - 70 ms apart, turned at most 20 degrees and moved at most 1 m (and 25 m/s).
     static LateRefusal LatePair(const VR::CameraRecord& a, const VR::CameraRecord& b) {
         for (const VR::CameraRecord* r : {&a, &b}) {
-            if (!r->driven || !r->dibr || r->menu || !r->first_person ||
-                !r->has_render_position || !(r->world_scale > 0.0f)) {
+            if (!VR::NativeTurn::CanCapture(*r)) {
                 return LateRefusal::Camera;
             }
         }
@@ -24741,57 +25070,65 @@ struct OpenXRPresenter::Impl {
         return LateRefusal::None;
     }
 
-    // The native turn warp (vr_native_turn.h; vr.ini native_turn_warp): the shown native pair warped
-    // by `m` (NativeTurnFollow's motion: the world turned by m.yaw about tracking up), the body as
-    // drawn, submitted from the late warp's own swapchain with the pairs' poses unmoved. False:
-    // nothing (no capture of this pair, the warp unavailable): the caller turns the poses instead.
-    // A turn under this (radians, ~0.0006 deg: a hundredth of a pixel at the eyes' density) is no
-    // turn: the pair goes up as it is (standing still the warp ran on most refreshes for nothing,
-    // 0.44 ms of GPU each).
-    static constexpr float NativeTurnWarpMinYaw = 1e-5f;
-    bool NativeTurnWarp(const XrFrameState& fs, const VrLate::Motion& m,
+    bool AdaptiveTurn() const {
+        // Angled-screen fallback uses a different reconstruction filter.
+        return native_turn_on && !native_canted_shown && VrNativeTurn::DebugTint() == 0.0f;
+    }
+
+    // Keep the original poses for the runtime. Only turn the world inside the images.
+    bool NativeTurnWarp(const VR::CameraRecord& rec, const VrLate::Motion& m,
+                        bool small_correction,
                         std::array<XrCompositionLayerProjectionView, 2>& views) {
-        (void)fs;
-        if (!native_turn_on || late_stopped || !late.IsActive()) {
+        if (!native_turn_on || late_stopped || !late->IsActive()) {
             return false;
         }
-        const auto slot = VrNativeTurn::Get(native_turn_shown);
-        if (!slot.valid || slot.record != content[0].source.record) {
-            ++native_turn_stats.no_capture;
-            return false;
-        }
+        const auto& slot = *native_turn_shown;
         VrLateWarp::NativeSource src{};
+        src.generation = slot.generation;
         src.inv_z = slot.inv_z;
         src.colour = slot.colour;
+        src.borrowed = slot.borrowed;
         src.eye_size = slot.eye_size;
-        // Each eye's part of the scene in the depth's pixels (the scene can be the upscaler's
-        // output, the depth the render's input size).
-        const float sx = slot.render.width ? float(slot.world.width) / float(slot.render.width) : 1.0f;
-        const float sy = slot.render.height ? float(slot.world.height) / float(slot.render.height) : 1.0f;
+        src.canted = native_canted_shown;
+        src.crops = slot.crops;
+        const auto tangents = [](const XrFovf& f) {
+            return std::array{std::tan(f.angleLeft), std::tan(f.angleRight),
+                              std::tan(f.angleUp), std::tan(f.angleDown)};
+        };
         for (u32 e = 0; e < 2; ++e) {
-            const vk::Rect2D& c = slot.crops[e];
-            src.crops[e] = {{static_cast<s32>(std::lround(c.offset.x * sx)),
-                             static_cast<s32>(std::lround(c.offset.y * sy))},
-                            {static_cast<u32>(std::lround(c.extent.width * sx)),
-                             static_cast<u32>(std::lround(c.extent.height * sy))}};
+            src.tan[e] = tangents(late_shown_crops[e].fov);
         }
+        // Decide for both eyes before body sampling or recording the warp.
+        // A skip leaves the already prepared, matching stereo pair in views.
+        if (small_correction && AdaptiveTurn()) {
+            const auto small = [&](u32 e) {
+                const auto& size = content[e].projection.rect.extent;
+                return VrNativeTurn::SubpixelTurn(m.yaw, src.tan[e], size.width, size.height);
+            };
+            if (small(0) && small(1)) {
+                ++native_turn_stats.subpixel;
+                return false;
+            }
+        }
+        ++native_turn_stats.attempted;
         // The hunter's body capsules in each eye's camera frame (LateBodyShapes, as the late
         // warp's own): the frame's camera point (its head) moved by the eye's offset from the
         // pair's middle. Only in the frame's own tracking space (after a recenter: none).
-        VR::CameraRecord rec{};
-        if (!VR::GetRecord(content[0].source.record, rec) || rec.space_serial != recenter_serial) {
+        if (rec.space_serial != recenter_serial) {
             ++native_turn_stats.no_capture;
             return false;
         }
+        // Both depth layers and the borrowed colours precede angled-screen correction. Keep
+        // all capsules, held boxes and game yaw in this same parallel frame.
+        const VR::Quat q_head = VR::QuatFromYawPitchRoll(rec.head_yaw, rec.head_pitch, rec.head_roll);
+        const VrLate::Quat qh{q_head.x, q_head.y, q_head.z, q_head.w};
+        const auto r = VrLate::FromQuat(qh);
+        const auto rs_t = VrLate::Transpose(r);
         {
-            const VR::Quat q_head =
-                VR::QuatFromYawPitchRoll(rec.head_yaw, rec.head_pitch, rec.head_roll);
-            const VrLate::Quat qh{q_head.x, q_head.y, q_head.z, q_head.w};
             const VrLate::Vec3 c_head = VrLate::CameraPoint(
-                {rec.head_position.x, rec.head_position.y, rec.head_position.z},
-                VrLate::YawOf(qh), {rec.head_origin.x, rec.head_origin.y, rec.head_origin.z},
-                rec.head_offset_limit_m, rec.eye_forward_m, rec.head_offset_down_m,
-                rec.roomscale);
+                {rec.head_position.x, rec.head_position.y, rec.head_position.z}, VrLate::YawOf(qh),
+                {rec.head_origin.x, rec.head_origin.y, rec.head_origin.z}, rec.head_offset_limit_m,
+                rec.eye_forward_m, rec.head_offset_down_m, rec.roomscale);
             const XrVector3f& p0 = content[0].pose.position;
             const XrVector3f& p1 = content[1].pose.position;
             const VrLate::Vec3 mid{0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y),
@@ -24808,93 +25145,104 @@ struct OpenXRPresenter::Impl {
             // this camera update): T(W) = A(b) (W - B) / s.
             const VrLate::Vec3 body_point = LateBodyPoint(rec);
             const float upm = rec.world_scale;
+            // Both parallel eyes must use the same tracked pose and animation snapshot.
+            const auto body = SampleLateBody(rec);
+            std::array<VrLate::Vec3, 2> cameras;
             for (u32 e = 0; e < 2; ++e) {
-                const XrPosef& pose = content[e].pose;
-                const VrLate::Vec3 c_e =
-                    c_head + (VrLate::Vec3{pose.position.x, pose.position.y, pose.position.z} - mid);
-                const VrLate::Quat q_e{pose.orientation.x, pose.orientation.y, pose.orientation.z,
-                                       pose.orientation.w};
-                bool game_arm = false;
-                src.body[e] = LateBodyShapes(rec, q_e, c_e, upm, game_arm, weapon);
-                // Each box into this eye's camera frame (as HunterBodyShapes' to_s): its centre,
-                // and the inverse of its axes (rows), so the shader's box test is |M^-1 (x - c)| <= 1.
-                const VrLate::Mat3 rs_t = VrLate::Transpose(VrLate::FromQuat(q_e));
-                u32 n = 0;
-                for (u32 k = 0; k < slot.held_count && n < 4; ++k) {
-                    const auto& box = slot.held[k];
-                    const VrLate::Vec3 cw{box.center[0], box.center[1], box.center[2]};
-                    const VrLate::Vec3 ct =
-                        VrLate::GameFromTracking(rec.base_yaw, cw - body_point) * (1.0f / upm);
-                    const VrLate::Vec3 ce = (rs_t * (ct - c_e)) * upm;
-                    std::array<VrLate::Vec3, 3> a{};
-                    float reach = VrLate::Length(ce);
-                    for (u32 i = 0; i < 3; ++i) {
-                        const VrLate::Vec3 aw{box.axes[i * 3], box.axes[i * 3 + 1],
-                                              box.axes[i * 3 + 2]};
-                        a[i] = rs_t * VrLate::GameFromTracking(rec.base_yaw, aw);
-                        reach += VrLate::Length(a[i]);
-                    }
-                    // M = [a0 a1 a2] (columns); its inverse's rows by the cross products.
-                    const VrLate::Vec3 r0 = VrLate::Cross(a[1], a[2]);
-                    const VrLate::Vec3 r1 = VrLate::Cross(a[2], a[0]);
-                    const VrLate::Vec3 r2 = VrLate::Cross(a[0], a[1]);
-                    const float det = VrLate::Dot(a[0], r0);
-                    if (!(std::abs(det) > 1e-9f)) {
-                        continue;
-                    }
-                    const float inv = 1.0f / det;
-                    src.boxes[e][n] = {ce.x,        ce.y,        ce.z,        0.0f,
-                                       r0.x * inv,  r0.y * inv,  r0.z * inv,  0.0f,
-                                       r1.x * inv,  r1.y * inv,  r1.z * inv,  0.0f,
-                                       r2.x * inv,  r2.y * inv,  r2.z * inv,  0.0f};
-                    src.body[e].reach = std::max(src.body[e].reach, reach);
-                    ++n;
-                }
-                src.box_count[e] = n;
+                const auto& p = content[e].pose.position;
+                cameras[e] = c_head + (VrLate::Vec3{p.x, p.y, p.z} - mid);
             }
+            VrLate::HunterBodyViews(body.pose, body.drawn, rs_t, cameras, upm, weapon, src.body);
+            // The eyes differ only in translation. Compute each held model's axes,
+            // inverse and tracking-space centre once for both eyes.
+            u32 n = 0;
+            for (u32 k = 0; k < slot.held_count && n < src.boxes[0].size(); ++k) {
+                const auto& box = slot.held[k];
+                const VrLate::Vec3 cw{box.center[0], box.center[1], box.center[2]};
+                const auto ct = VrLate::GameFromTracking(rec.base_yaw, cw - body_point) * (1.0f / upm);
+                std::array<VrLate::Vec3, 3> a{};
+                std::array<float, 3> lengths{};
+                for (u32 i = 0; i < 3; ++i) {
+                    const VrLate::Vec3 aw{box.axes[i * 3], box.axes[i * 3 + 1], box.axes[i * 3 + 2]};
+                    a[i] = rs_t * VrLate::GameFromTracking(rec.base_yaw, aw);
+                    lengths[i] = VrLate::Length(a[i]);
+                }
+                const auto r0 = VrLate::Cross(a[1], a[2]);
+                const auto r1 = VrLate::Cross(a[2], a[0]);
+                const auto r2 = VrLate::Cross(a[0], a[1]);
+                const float det = VrLate::Dot(a[0], r0);
+                if (!(std::abs(det) > 1e-9f))
+                    continue;
+                const float inv = 1.0f / det;
+                for (u32 e = 0; e < 2; ++e) {
+                    const auto ce = (rs_t * (ct - cameras[e])) * upm;
+                    const float reach = VrLate::Length(ce) + lengths[0] + lengths[1] + lengths[2];
+                    if (!src.bounds[e].full) {
+                        VrLate::TurnBounds box_bounds;
+                        box_bounds.Box(ce, a[0], a[1], a[2]);
+                        src.bounds[e].MergeVisible(box_bounds, src.tan[e]);
+                    }
+                    src.boxes[e][n] = {ce.x,       ce.y,       ce.z,       0.0f,
+                                       r0.x * inv, r0.y * inv, r0.z * inv, 0.0f,
+                                       r1.x * inv, r1.y * inv, r1.z * inv, 0.0f,
+                                       r2.x * inv, r2.y * inv, r2.z * inv, 0.0f};
+                    src.body[e].reach = std::max(src.body[e].reach, reach);
+                }
+                ++n;
+            }
+            src.box_count = {n, n};
         }
-        src.gpu = content[0].source.gpu != nullptr ? content[0].source.gpu->Handle() : vk::Semaphore{};
+        src.gpu =
+            content[0].source.gpu != nullptr ? content[0].source.gpu->Handle() : vk::Semaphore{};
         src.gpu_tick = content[0].source.gpu_tick;
         src.space = content[0].source.space;
         const float c = std::cos(-m.yaw), sn = std::sin(-m.yaw);
         // RotY(a): x' = cos a x + sin a z, z' = -sin a x + cos a z (tracking space, y up).
-        const float ry[3][3] = {{c, 0.0f, sn}, {0.0f, 1.0f, 0.0f}, {-sn, 0.0f, c}};
+        const VrLate::Mat3 yaw{{{c, 0.0f, sn}, {0.0f, 1.0f, 0.0f}, {-sn, 0.0f, c}}};
+        // Both source eyes share the head's orientation. Compute R^T Y R once.
+        const auto motion = rs_t * (yaw * r);
         for (u32 e = 0; e < 2; ++e) {
             const XrPosef pose = content[e].pose;
-            const XrFovf fov = content[e].projection.fov;
-            if (content[e].projection.rect.extent.width != static_cast<s32>(slot.eye_size[e].width) ||
-                content[e].projection.rect.extent.height != static_cast<s32>(slot.eye_size[e].height)) {
+            const auto& projection = content[e].projection;
+            const auto& size = projection.rect.extent;
+            const auto& input = slot.eye_size[e];
+            if (size.width <= 0 || size.height <= 0 ||
+                static_cast<u32>(size.width) > input.width ||
+                static_cast<u32>(size.height) > input.height ||
+                (!src.canted && (static_cast<u32>(size.width) != input.width ||
+                                 static_cast<u32>(size.height) != input.height))) {
                 ++native_turn_stats.size_mismatch;
                 return false;
             }
-            src.eye_poses[e] = pose;
-            src.fovs[e] = fov;
-            src.tan[e] = {std::tan(fov.angleLeft), std::tan(fov.angleRight), std::tan(fov.angleUp),
-                          std::tan(fov.angleDown)};
-            // R: eye -> tracking (the pose's orientation).
-            const XrQuaternionf& q = pose.orientation;
-            const float x = q.x, y = q.y, z = q.z, w = q.w;
-            const float r[3][3] = {
-                {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
-                {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
-                {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)},
-            };
-            // M = R^T RotY(-yaw) R: the source ray of an output ray (eye space), the image the
-            // runtime would show for the pose turned by YawQuat(yaw) (VrLate::MoveCamera).
-            float t[3][3]{};
-            for (u32 i = 0; i < 3; ++i)
-                for (u32 j = 0; j < 3; ++j)
-                    for (u32 k = 0; k < 3; ++k)
-                        t[i][j] += ry[i][k] * r[k][j];
-            for (u32 i = 0; i < 3; ++i) {
-                for (u32 j = 0; j < 3; ++j) {
-                    float v = 0.0f;
-                    for (u32 k = 0; k < 3; ++k)
-                        v += r[k][i] * t[k][j];
-                    src.m[e][i * 4 + j] = v;
-                }
-                src.m[e][i * 4 + 3] = 0.0f;
+            src.output_size[e] = {static_cast<u32>(size.width), static_cast<u32>(size.height)};
+            // The first whole-body capsule surrounds the eye. Once covered,
+            // the remaining shapes cannot enlarge the mask.
+            for (u32 i = 0; i < src.body[e].count && !src.bounds[e].full; ++i) {
+                VrLate::TurnBounds capsule_bounds;
+                capsule_bounds.Add(src.body[e].capsules[i]);
+                src.bounds[e].MergeVisible(capsule_bounds, src.tan[e]);
             }
+            src.eye_poses[e] = pose;
+            src.fovs[e] = projection.fov;
+            // Fold both FOV conversions into the per-eye matrix once. This
+            // also leaves room for edge handling without extra texture reads.
+            const auto located = src.canted ? tangents(projection.fov) : src.tan[e];
+            const auto project = [&](const VrLate::Mat3& rotation) {
+                const auto& a = rotation.m;
+                return VR::Cant::ProjectUV({a[0][0], a[0][1], a[0][2], a[1][0], a[1][1],
+                                            a[1][2], a[2][0], a[2][1], a[2][2]},
+                                           located, src.tan[e]);
+            };
+            auto world_rotation = motion;
+            if (src.canted) {
+                const auto& q = rec.eye_cant[e];
+                const auto cant = VrLate::FromQuat({q.x, q.y, q.z, q.w});
+                src.body_uv[e] = project(cant);
+                world_rotation = motion * cant;
+            }
+            const auto world = project(world_rotation);
+            for (u32 i = 0; i < 3; ++i)
+                std::copy_n(world.data() + 3 * i, 3, src.m[e].data() + 4 * i);
         }
         // Its work goes on the graphics queue: with the runtime's own queue Submit does not hold
         // the game's submit lock here (it takes it around the late warp alone, as here, in the
@@ -24903,176 +25251,34 @@ struct OpenXRPresenter::Impl {
         if (xrq.Own()) {
             game_lock.lock();
         }
-        return late.RenderNative(src, views);
+        const bool warped = late->RenderNative(src, views);
+        if (!late->IsActive()) {
+            VrNativeTurn::Stop();
+            native_turn_retiring = true;
+        }
+        return warped;
     }
 
-    // Native stereo (the game draws both eyes; the late warp needs a DIBR capture): the eye
-    // poses a native frame goes up with are moved with the game camera's own motion since its
-    // camera update (smooth stick turns, lock-on, walking: LateMotion, the late warp's own model,
-    // at this XR frame's display time), so the runtime's reprojection turns the picture with the
-    // world on the refreshes that show it again, as it already does for the head. Without it a
-    // stick turn below the headset's rate stands still for a refresh and jumps: a double image.
-    // The hunter's arms and weapon are in the picture and turn with it (by at most a refresh's
-    // turn). Follows late_warp_motion (Comfort > Smooth motion); VR_NATIVE_TURN=0 turns it off.
-    void NativeTurnFollow(const XrFrameState& fs,
-                          std::array<XrCompositionLayerProjectionView, 2>& views) {
-        static const bool env_off = [] {
-            const char* value = std::getenv("VR_NATIVE_TURN");
-            return value && value[0] == '0';
-        }();
-        if (env_off || !content[0].native || !content[1].native ||
-            session_state != XR_SESSION_STATE_FOCUSED || content[0].source.record == 0 ||
-            content[0].source.record != content[1].source.record) {
-            return;
-        }
-        auto& st = native_turn_stats;
-        ++st.frames;
-        VR::CameraRecord rec{};
-        VrLate::Motion m{};
-        const bool have = VR::GetRecord(content[0].source.record, rec) && rec.has_render_position;
-        const bool path = have && LateMotion(fs, rec, m);
-        const float path_yaw = path ? m.yaw : 0.0f;
-        // The stick's own turn: the frame's heading holds the smooth turn up to its update's take
-        // (turn_taken_ns); the rest up to this display time is added from the stick's rates, as
-        // the runtime adds the head's turn, so a stick turn starts and stops with no delay (the
-        // camera path above trails the stick by the game's whole pipeline, ~50 ms). Snap turns,
-        // lock-on and the game's own camera stay with the path. VR_NATIVE_TURN_INPUT=0: path only.
-        static const bool input_env_off = [] {
-            const char* value = std::getenv("VR_NATIVE_TURN_INPUT");
-            return value && value[0] == '0';
-        }();
-        const bool input_off = input_env_off || !VR::GetSettings().stick_turn_instant;
-        float stick = NAN;
-        if (!input_off && have && rec.driven && rec.first_person && !rec.menu &&
-            rec.space_serial == recenter_serial) {
-            // Each stick reading is this XR frame's: its rate holds for one refresh after it was
-            // read, not on to the display time (~2 refreshes later), or a release would show a
-            // refresh's turn too many and take it back (measured: a 1-degree step back).
-            const s64 to = std::min(XrToSteady(fs.predictedDisplayTime),
-                                    VR::LastStickRateNs() + fs.predictedDisplayPeriod);
-            stick = VR::StickTurnBetween(rec.turn_taken_ns, to);
-            // Within the frame's spare view (fov_margin_deg round the eyes): a faster turn keeps
-            // the rest of its lag rather than showing past the frame's edge. More than twice that
-            // is a snap or quick turn: left to the path.
-            const float room = std::max(VR::GetSettings().fov_margin_deg, 0.0f) * DegToRadF;
-            if (!(std::abs(stick) <= 2.0f * room + 1e-4f)) {
-                stick = NAN;
-            } else {
-                stick = std::clamp(stick, -room, room);
-            }
-        }
-        const bool use_stick = !std::isnan(stick);
-        if (use_stick) {
-            m.yaw = stick;
-        }
-        const bool moved = path || (use_stick && stick != 0.0f);
-        // VR_NATIVE_TURN_LOG=<n> (tests): n lines, one per XR frame: the display time, the shown
-        // frame's record, its camera update's time and heading, the turn added, the path's own
-        // turn and the stick's rate (rad/s) read for this XR frame.
-        static s32 log_left = [] {
-            const char* value = std::getenv("VR_NATIVE_TURN_LOG");
-            return value ? std::max(std::atoi(value), 0) : 0;
-        }();
-        if (log_left > 0 && have) {
-            --log_left;
-            LOG_INFO(Render_Vulkan,
-                     "VR native turn log: display {} rec {} tick {} base {:.6f} add {:.6f} moved {} "
-                     "path {:.6f} stick {} rate {:.4f}",
-                     XrToSteady(fs.predictedDisplayTime), rec.id, rec.tick_ns, rec.base_yaw,
-                     moved ? m.yaw : 0.0f, moved ? 1 : 0, path_yaw, use_stick ? 1 : 0,
-                     smooth_turn_rate);
-        }
-        if (!moved) {
-            ++st.unmoved;
-        } else if (std::abs(m.yaw) >= NativeTurnWarpMinYaw && NativeTurnWarp(fs, m, views)) {
-            // The native turn warp (vr_native_turn.h): the world turned in the image, the body
-            // as drawn, the poses unmoved.
-            const double deg = std::abs(m.yaw) * RadToDeg;
-            ++st.moved;
-            ++st.warped;
-            st.deg += deg;
-            st.deg_max = std::max(st.deg_max, deg);
-        } else {
-            for (u32 i = 0; i < 2; ++i) {
-                auto& pose = views[i].pose;
-                VrLate::Quat q{pose.orientation.x, pose.orientation.y, pose.orientation.z,
-                               pose.orientation.w};
-                VrLate::Vec3 c{pose.position.x, pose.position.y, pose.position.z};
-                VrLate::MoveCamera(m, q, c);
-                pose.orientation = {q.x, q.y, q.z, q.w};
-                pose.position = {c.x, c.y, c.z};
-            }
-            const double deg = std::abs(m.yaw) * RadToDeg;
-            ++st.moved;
-            st.deg += deg;
-            st.deg_max = std::max(st.deg_max, deg);
-        }
-        const s64 now = SteadyNs();
-        if (st.since_ns == 0) {
-            st.since_ns = now;
-        } else if (now - st.since_ns >= 5'000'000'000) {
-            if (st.moved != 0) {
-                LOG_INFO(Render_Vulkan,
-                         "VR native turn: {} of {} frames turned with the game camera ({} by the "
-                         "turn warp; not warped: {} no capture, {} size), {:.3f} deg on average, "
-                         "{:.3f} at most; held models' boxes: left hand {}, right hand {} of the "
-                         "warps (else that hand's capsule)",
-                         st.moved, st.frames, st.warped, st.no_capture, st.size_mismatch,
-                         st.deg / st.moved, st.deg_max, st.held[0], st.held[1]);
-            }
-            st = {};
-            st.since_ns = now;
-        }
-    }
-
-    // Frame thread (Submit), the shown capture's camera update `rec`: the world's motion to show
-    // at this XR frame's display time, from the camera updates around it. The camera update's
-    // time maps to the display by the low envelope of the captures' first display latencies, so
-    // the world moves on evenly at the display's rate; between `rec` and the next update the
-    // motion is interpolated (that update exists in practice: the game runs ahead of the display),
-    // else extrapolated from the previous one, never past one frame. False: none (the world as
-    // the capture saw it).
-    bool LateMotion(const XrFrameState& fs, const VR::CameraRecord& rec, VrLate::Motion& out) {
-        // late_warp_motion is live (the VR page's Comfort > Smooth motion); VR_LATE_MOTION
-        // (tests) overrides it.
-        const bool motion_now =
-            late_motion_env >= 0 ? late_motion_env > 0 : VR::GetSettings().late_warp_motion;
-        if (motion_now != late_motion_on) {
-            late_motion_on = motion_now;
-            LOG_INFO(Render_Vulkan, "VR late motion: {} (late_warp_motion={}, changed while running)",
-                     motion_now ? "on" : "off", motion_now ? 1 : 0);
-        }
-        if (!late_motion_on) {
-            return false;
-        }
-        auto& st = late_stats;
+    void ObserveLatency(const XrFrameState& fs, const VR::CameraRecord& rec) {
         if (rec.id != late_latency_record) {
-            // The capture's first display: its latency (and its camera update's step from the
-            // last one's) join the last 16. The shown camera's time is the display time minus
-            // their median latency and about half their median step: so each frame is shown from
-            // half a hold before its own camera update to half a hold after it (the least warp),
-            // and the game's later updates exist for it (the extrapolation is rare).
-            if (late_latency_record != 0 && rec.id == late_latency_record + 1 &&
-                rec.tick_ns > late_latency_tick) {
+            // Track first displays and the camera steps between consecutive records.
+            const bool consecutive = late_latency_record != 0 && rec.id == late_latency_record + 1 &&
+                                     rec.tick_ns > late_latency_tick;
+            if (consecutive) {
                 late_steps[late_steps_next++ % late_steps.size()] = rec.tick_ns - late_latency_tick;
+                ++late_step_streak;
+            } else {
+                // Preserve the original median, but wait for fresh cadence evidence.
+                late_step_streak = 0;
             }
             late_latency_record = rec.id;
             late_latency_tick = rec.tick_ns;
             late_latency[late_latency_next++ % late_latency.size()] =
                 XrToSteady(fs.predictedDisplayTime) - rec.tick_ns;
-            const auto median = [](const auto& ring, u64 written) {
-                const u64 n = std::min<u64>(written, ring.size());
-                std::array<s64, 16> v{};
-                std::copy_n(ring.begin(), n, v.begin());
-                std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
-                return n > 0 ? v[n / 2] : s64{0};
-            };
-            // Half a step less half a refresh: a frame held 3 refreshes is shown one refresh's
-            // time before its update, at it and after it; one held 2, half a refresh either side.
-            late_latency_min_ns =
-                median(late_latency, late_latency_next) +
-                std::max<s64>(median(late_steps, late_steps_next) - fs.predictedDisplayPeriod, 0) /
-                    2;
+            const auto hold = VrNativeTurn::Hold(late_steps, late_steps_next, fs.predictedDisplayPeriod,
+                                                 AdaptiveTurn() ? late_step_streak : 0);
+            late_latency_min_ns = VrNativeTurn::TimingMedian(late_latency, late_latency_next) + hold.offset;
+            native_turn_centered = hold.centered;
         }
         // The latency used follows that at most 0.3 ms per XR frame (a step of it would be a step
         // of the shown camera's time: a jump of the walk), unless it is far off (the start, a
@@ -25083,6 +25289,75 @@ struct OpenXRPresenter::Impl {
             late_latency_ns += std::clamp<s64>(late_latency_min_ns - late_latency_ns, -300'000,
                                                300'000);
         }
+    }
+
+    bool NativeTurnFollow(const XrFrameState& fs,
+                          std::array<XrCompositionLayerProjectionView, 2>& views) {
+        if (late_stopped || !VrNativeTurn::Enabled() || !content[0].native || !content[1].native ||
+            session_state != XR_SESSION_STATE_FOCUSED || content[0].source.record == 0 ||
+            content[0].source.record != content[1].source.record) {
+            return false;
+        }
+        VR::CameraRecord rec{};
+        if (!VR::GetRecord(content[0].source.record, rec) || !rec.has_render_position)
+            return false;
+        if (!native_turn_shown || native_turn_shown->record != rec.id ||
+            content[0].source.serial != content[1].source.serial ||
+            content[0].source.serial != late_shown_serial) {
+            // Keep the timing estimator warm even while walking straight. Count only
+            // missing turns we expected to capture, once per displayed record.
+            if (rec.id != late_latency_record && VR::NativeTurn::CanCapture(rec) &&
+                VR::RecentNativeTurn(rec.id))
+                ++native_turn_stats.no_capture;
+            ObserveLatency(fs, rec);
+            return false;
+        }
+        VrLate::Motion m{};
+        bool small_correction = false;
+        const bool first = rec.id != late_latency_record;
+        if (!LateMotion(fs, rec, m, &small_correction))
+            return false;
+        // Once this pair has advanced, a busy slot must not send it back to
+        // its original heading. Reuse the released image with its own poses.
+        const auto repeat = [&] {
+            return native_advance != 0.0f &&
+                   late->RepeatNative(views, recenter_serial, native_turn_shown->generation);
+        };
+        if (native_advance != 0.0f && std::abs(m.yaw) <= std::abs(native_advance))
+            return repeat();
+        if (std::abs(m.yaw) < VrNativeTurn::MinYaw)
+            return false;
+        if (!NativeTurnWarp(rec, m, small_correction, views))
+            return repeat();
+        native_advance = first ? 0.0f : m.yaw;
+        ++native_turn_stats.warped;
+        return true;
+    }
+
+    // Frame thread (Submit), the shown capture's camera update `rec`: the world's motion to show
+    // at this XR frame's display time, from the camera updates around it. The camera update's
+    // time maps to the display by the low envelope of the captures' first display latencies, so
+    // the world moves on evenly at the display's rate; between `rec` and the next update the
+    // motion is interpolated (that update exists in practice: the game runs ahead of the display),
+    // else extrapolated from the previous one, never past one frame. False: none (the world as
+    // the capture saw it).
+    bool LateMotion(const XrFrameState& fs, const VR::CameraRecord& rec, VrLate::Motion& out,
+                    bool* small_correction = nullptr) {
+        // late_warp_motion is live (the VR page's Comfort > Smooth motion); VR_LATE_MOTION
+        // (tests) overrides it.
+        const bool motion_now =
+            late_motion_env >= 0 ? late_motion_env > 0 : VR::GetSettings().late_warp_motion.Load();
+        if (motion_now != late_motion_on) {
+            late_motion_on = motion_now;
+            LOG_INFO(Render_Vulkan, "VR late motion: {} (late_warp_motion={}, changed while running)",
+                     motion_now ? "on" : "off", motion_now ? 1 : 0);
+        }
+        if (!late_motion_on) {
+            return false;
+        }
+        auto& st = late_stats;
+        const bool first = rec.id != late_latency_record;
+        ObserveLatency(fs, rec);
         if (late_motion_ab_period_s > 0.0f) {
             const s64 now = SteadyNs();
             if (late_motion_ab_switch_ns == 0) {
@@ -25199,6 +25474,14 @@ struct OpenXRPresenter::Impl {
         const float f = step_ms > 0.0f ? target_ms / step_ms : 0.0f;
         out = VrLate::MotionBetween(rec.base_yaw, body_s, shown_base, shown, 1.0f,
                                     rec.world_scale);
+        if (small_correction) {
+            // Native only. Never predict through a stop, a reversal or a missing
+            // update. The optional previous point precedes the source at t=0.
+            const float neighbour =
+                first ? (points[0].t < 0 ? points[0].base - rec.base_yaw : 0.0f)
+                      : (ahead ? 0.0f : VrLate::WrapPi(path[1].base_yaw - rec.base_yaw));
+            out.yaw = VrNativeTurn::BetweenCaptures(out.yaw, neighbour);
+        }
         const double mm = VrLate::Length(out.t) * 1000.0;
         const double deg = std::abs(out.yaw) * RadToDeg;
         if (late_motion_log_left > 0 && (mm >= 0.2 || std::abs(out.yaw) >= 2e-5f) &&
@@ -25216,7 +25499,18 @@ struct OpenXRPresenter::Impl {
                      late_latency_ns * 1e-6, fs.predictedDisplayTime, shown.x, shown.y, shown.z,
                      shown_base, body_s.x, body_s.y, body_s.z, rec.base_yaw);
         }
-        if (mm < 0.2 && std::abs(out.yaw) < 2e-5f) {
+        if (small_correction) {
+            ++native_turn_stats.fits;
+            // LatePair accepted this interval, immediately before or after rec.
+            *small_correction = VrNativeTurn::SmallCorrection(
+                out.yaw, VrLate::WrapPi(path[1].base_yaw - path[0].base_yaw),
+                path[1].tick_ns - path[0].tick_ns, fs.predictedDisplayPeriod);
+        }
+        // Centering a slow turn can put both corrections under the ordinary stillness cutoff.
+        const float still_yaw = small_correction
+                                    ? VrNativeTurn::StillYaw(native_turn_centered, *small_correction)
+                                    : 2e-5f;
+        if (mm < 0.2 && std::abs(out.yaw) < still_yaw) {
             ++st.motion_still; // standing still: the plain warp, exact
             return false;
         }
@@ -25244,11 +25538,11 @@ struct OpenXRPresenter::Impl {
     // walls, door frames and the floor beside him as his body); our in-frame items (held items,
     // the quick-item cards) are body by their own coverage mask. `game_arm`: the game animates an
     // arm (its weapon's place is unknown).
-    VrLate::BodyShapes LateBodyShapes(const VR::CameraRecord& rec, const VrLate::Quat& qs,
-                                      const VrLate::Vec3& c_s, float upm, bool& game_arm,
-                                      std::array<bool, 2> weapon = {true, true}) const {
-        game_arm = false;
-        const VrLate::Mat3 rs_t = VrLate::Transpose(VrLate::FromQuat(qs));
+    struct LateBodySample {
+        VrLate::HunterPose pose;
+        VrLate::BodyDrawn drawn;
+    };
+    LateBodySample SampleLateBody(const VR::CameraRecord& rec) const {
         const VrLate::Vec3 origin{rec.head_origin.x, rec.head_origin.y, rec.head_origin.z};
         VrLate::HunterPose pose{};
         pose.head = VrLate::CameraPoint(
@@ -25268,10 +25562,8 @@ struct OpenXRPresenter::Impl {
             const bool own = hands != nullptr && hands->space_serial == rec.space_serial &&
                              VR::Body::IsTracked(hands->hand[side]) &&
                              (!status_ok || !status.driven || status.drawn_weight[side] >= 0.5f);
-            if (!own) {
-                game_arm = true;
+            if (!own)
                 continue;
-            }
             const auto& hand = hands->hand[side];
             pose.own[side] = true;
             pose.grip[side] = VrLate::Vec3{hand.p.x, hand.p.y, hand.p.z} - origin;
@@ -25285,7 +25577,15 @@ struct OpenXRPresenter::Impl {
                                         : arms == VR::Body::DrawnArms::Forearms
                                             ? VrLate::BodyDrawn::Forearms
                                             : VrLate::BodyDrawn::Whole;
-        return VrLate::HunterBodyShapes(pose, drawn, rs_t, c_s, upm, weapon);
+        return {pose, drawn};
+    }
+
+    VrLate::BodyShapes LateBodyShapes(const VR::CameraRecord& rec, const VrLate::Quat& qs,
+                                      const VrLate::Vec3& c_s, float upm, bool& game_arm) const {
+        const auto body = SampleLateBody(rec);
+        game_arm = !body.pose.own[0] || !body.pose.own[1];
+        return VrLate::HunterBodyShapes(body.pose, body.drawn, VrLate::Transpose(VrLate::FromQuat(qs)),
+                                        c_s, upm);
     }
 
     // Presenter's destructor (any thread), before the captures go: no late warp from now on, and
@@ -25313,7 +25613,7 @@ struct OpenXRPresenter::Impl {
             }
             warp_done_semaphore = semaphore;
         }
-        late.SetDoneSemaphore(warp_done_semaphore);
+        late->SetDoneSemaphore(warp_done_semaphore);
         if (warp_done_thread.joinable()) {
             return;
         }
@@ -25374,11 +25674,16 @@ struct OpenXRPresenter::Impl {
         std::scoped_lock lk{Scheduler::submit_mutex, xr_mutex};
         LockTrace::Hold trace{"late warp shutdown", lock_start}; // VR_LOCK_TRACE only
         late_stopped = true;
+        native_build.Cancel(); // drained after the frame thread joins
+        VrNativeTurn::Stop();
+        native_turn_shown.reset();
+        // dibr_recording belongs to the recording thread, even during shutdown.
         late_enabled.store(false);
         VR::SetLateWarpAvailable(false);
         late_shown = {};
         for (auto& frame : dibr_queue) {
             frame.late = {};
+            frame.native_turn.reset();
         }
         UpdateLateBusy();
         {
@@ -27543,7 +27848,7 @@ struct OpenXRPresenter::Impl {
                              : UiCanvasText({0.0f, 0.0f, VR::Ui::StageWidth, VR::Ui::StageHeight},
                                             VR::Ui::CanvasKind::Whole),
                          s.ui_menu_distance_m, UiCurved() ? ", curved" : ", flat");
-            } else if (ui_canvas.valid && VR::Page::Runtime::Get().Visible()) {
+            } else if (ui_canvas.valid && VR::Page::Runtime::Get().CoversMenu()) {
                 // The VR page is up on the canvas: it stays where it is while you look around
                 // (at the world while Height changes it; the play test of 2026-10-09: a look
                 // down for 1 s slid the page 30 deg down, to the canvas's -30 deg limit).
@@ -28377,7 +28682,9 @@ struct OpenXRPresenter::Impl {
         //    opened).
         float canvas_w_deg = 0.0f; // the canvas as shown (deg): where the menu's HUD goes
         float canvas_h_deg = 0.0f;
+        float canvas_dim = 1.0f;
         if (ui_alpha[2] > 0.004f && ui_canvas.valid) {
+            canvas_dim = PageCanvasDim();
             // Every crop within the view both eyes share (VR::Ui::CanvasDegPerPx).
             const VR::Ui::CanvasLimits limits = UiCanvasLimits();
             const bool crop =
@@ -28393,7 +28700,7 @@ struct OpenXRPresenter::Impl {
                 const s32 y1 = std::clamp(static_cast<s32>(std::ceil(f[3])), y0 + 1, bh);
                 const VR::Ui::StageRect rect{x0 / k, y0 / k, x1 / k, y1 / k};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Menu, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
                 canvas_w_deg = rect.Width() * dpp;
@@ -28406,13 +28713,13 @@ struct OpenXRPresenter::Impl {
                 const s32 y1 = std::clamp(static_cast<s32>(std::ceil(cr.cy + cr.hh)), y0 + 1, bh);
                 const VR::Ui::StageRect rect{x0 / k, y0 / k, x1 / k, y1 / k};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Dialog, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
             } else {
                 const VR::Ui::StageRect rect{0.0f, 0.0f, VR::Ui::StageWidth, VR::Ui::StageHeight};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Whole, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{0, 0}, {bw, bh}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{0, 0}, {bw, bh}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
                 canvas_w_deg = rect.Width() * dpp;
@@ -28434,7 +28741,7 @@ struct OpenXRPresenter::Impl {
                 const XrRect2Di rect =
                     UiSheetRect(c, seg.rect, &VR::Ui::Slots::Layout::status)
                         .value_or(stage_rect(seg.rect, bh));
-                arc(ui_alpha[3] * PageCanvasDim(), rect,
+                arc(ui_alpha[3] * canvas_dim, rect,
                     ui_canvas.now.yaw - seg.yaw_deg / RadToDeg,
                     ui_canvas.now.pitch + seg.row_pitch_deg / RadToDeg, ui_canvas.now.origin,
                     s.ui_menu_distance_m, seg.WidthDeg(), local_space);
@@ -28560,6 +28867,9 @@ struct OpenXRPresenter::Impl {
                 page_drawn[i].pose = VrMirrorXr::Pose(page_drawn[i].pose);
             }
         }
+        const auto sync = xrq.PlanGameBatch(0); // acquire was already waited by the game's copy
+        if (xrq.Own() && !sync.signal)
+            return false;
         const auto cmd = ui_compose.Begin();
         if (!cmd) return false;
         const vk::Image atlas_image = atlas ? vk::Image{atlas->images[atlas->index].image} : vk::Image{};
@@ -28648,11 +28958,12 @@ struct OpenXRPresenter::Impl {
                     overlay_in_eye.OffscreenView(),size,{&screen,1},eye_poses[i],fov,ui_frame_pose);
             }
         }
-        const auto sync = xrq.PlanGameBatch(0); // acquire was already waited by the game's copy
         // The bake image this slot samples: never written again until the slot is done.
         page_bake_reads[ui_compose.SlotIndex() & 1] = bake_page ? page_image : -1;
         if (!ui_compose.Submit(instance.GetGraphicsQueue(),sync.signal,sync.signal_value)) return false;
         xrq.GameBatchSubmitted(sync);
+        if (!xrq.Ordered())
+            return false;
         Common::SyncLog::Line("compose rec=%llu head_t=%lld ui=%u pieces=%u overlay=%u page=%d gpu_ms=%.4f",
             static_cast<unsigned long long>(frame.record.id),static_cast<long long>(frame.record.head_time),
             want_ui ? 1u : 0u,piece_count,snapshot ? 1u : 0u,page_image,ui_compose.LastGpuMs());
@@ -28772,7 +29083,7 @@ struct OpenXRPresenter::Impl {
                          : std::string{"black (the runtime cannot dim layers)"});
             return;
         }
-        if (VR::Page::Runtime::Get().Visible()) {
+        if (VR::Page::Runtime::Get().CoversMenu()) {
             panel_off_time = 0.0f; // the VR page on it stays put while you look around
         } else if (s.menu_follow_deg > 0.0f) {
             const VR::Vec3 view = VR::Rotate(head.head.orientation, VR::Vec3{0.0f, 0.0f, -1.0f});
@@ -29131,7 +29442,7 @@ struct OpenXRPresenter::Impl {
         bool views_valid{false};
         std::array<XrCompositionLayerProjectionView, 2> views{};
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        VrXrLayers::BaseProbe probe{}; // xrEndFrame rejected a frame with it: the next without
+        VrXrLayers::LayerProbe probe{}; // xrEndFrame rejected a frame with it: the next without
         s32 reject_code{0};
     };
     static constexpr u32 BaseLayerSize = 16;
@@ -29268,7 +29579,8 @@ struct OpenXRPresenter::Impl {
         // The late warp's source: the frame's capture (in its VrStereoWarp slot), the camera
         // record it was drawn with, each eye's crop of the render and the stamp's other rows.
         VrStereoWarp::LateCapture late{};
-        s32 native_turn_slot{-1}; // StereoEyes::native_turn_slot
+        bool native_canted{};
+        std::shared_ptr<const VrNativeTurn::SlotView> native_turn;
         VR::CameraRecord record{};
         std::array<EyeProjection, 2> render_crops{};
         u64 flip_record{0};
@@ -30072,6 +30384,10 @@ struct OpenXRPresenter::Impl {
     float vial_time{0.0f};
     s64 vial_contact_log_ns{0};
     VR::VialContact::Gate vial_gate{}; // syringe hub against posed anatomy
+    // ... and against a co-op partner's body (his capsules, coop_down.h): a stab gives him the vial.
+    VR::VialContact::PartnerGate vial_partner_gate{};
+    u64 vial_partner_token{};
+    bool inject_give{false}; // the pending injection is a vial given to the partner
     float vial_reach_age{10.0f}; // since the vial hand last reached for the arm (VialReaching)
     bool inject_waiting{false};  // a request is with the game thread
     float inject_wait{0.0f};
@@ -30349,6 +30665,7 @@ struct OpenXRPresenter::Impl {
     bool overlay_debug{false};
     bool aim_in_grip_logged{false};
     // Lean to dodge.
+    VR::Lean::Counterattack lean_attack{};
     VR::Lean::Detector lean{};
     VR::Lean::Detector lean_iframes{}; // lean_iframes: the same lean, i-frames only
     VR::Lean::DuckDetector duck_iframes{}; // duck_iframes_ms: a quick duck, i-frames only
@@ -30552,7 +30869,8 @@ struct OpenXRPresenter::Impl {
     s64 ui_anchor_log_ns{0};
     u64 ui_layers_submitted{0};
     // ---- The late warp (vr.ini late_warp): frame thread, the shown pair's source under xr_mutex.
-    VrLateWarp late;
+    std::unique_ptr<VrLateWarp> late;
+    VR::NativeTurn::Preparation<NativeBuild> native_build;
     // Canted displays: the game-rate pair's eyes turned into their own views (RecordStereoCopy;
     // initialized at the first canted pair, once).
     VrEyeCant eye_cant;
@@ -30570,7 +30888,8 @@ struct OpenXRPresenter::Impl {
     bool late_stopped{false};             // ShutdownLateWarp (xr_mutex)
     std::atomic<u32> late_busy{0};        // VrStereoWarp slots in use (UpdateLateBusy)
     VrStereoWarp::LateCapture late_shown{}; // the shown pair's capture ...
-    s32 native_turn_shown{-1}; // the shown native pair's turn warp slot (vr_native_turn.h)
+    bool native_canted_shown{};
+    std::shared_ptr<const VrNativeTurn::SlotView> native_turn_shown;
     VR::CameraRecord late_shown_record{};   // ... its camera record, crops, publish serial,
     std::array<EyeProjection, 2> late_shown_crops{};
     u64 late_shown_serial{0};
@@ -30585,6 +30904,7 @@ struct OpenXRPresenter::Impl {
     std::array<u64, 4> late_steady_counts{};
     double late_steady_deg_sum{0.0};
     bool late_steady_logged{false};
+    VrXrLayers::LayerProbe native_probe{};
     bool late_probe{false}; // the last frame with the late pair was rejected: next one without
     u32 late_strikes{0};
     s32 late_reject_code{0};
@@ -30611,6 +30931,9 @@ struct OpenXRPresenter::Impl {
     s64 late_latency_tick{0};       // ... its camera update's time
     std::array<s64, 16> late_steps{}; // the steps between consecutive first-shown updates
     u64 late_steps_next{0};
+    bool native_turn_centered{};
+    float native_advance{}; // accepted forward correction of this exact pair only
+    u64 late_step_streak{0}; // consecutive displayed steps since the last missing record
     s64 late_latency_min_ns{0}; // their median and half the median step
     s64 late_latency_ns{0};     // ... followed slowly: the display latency of a camera update
     struct LateStats {
@@ -30635,15 +30958,14 @@ struct OpenXRPresenter::Impl {
         double motion_deg{}, motion_deg_max{};
         double body_capsules{};
     } late_stats{};
-    static constexpr float DegToRadF = 0.0174532925f;
     struct NativeTurnStats {
-        u32 frames{}, moved{}, unmoved{};
-        u32 warped{}, no_capture{}, size_mismatch{}; // the native turn warp (NativeTurnWarp)
-        std::array<u32, 2> held{}; // ... warps with a held model's box, left and right hand
-        double deg{}, deg_max{};
-        s64 since_ns{};
+        u32 attempted{}, warped{}, no_capture{}, size_mismatch{}, fits{}, subpixel{};
+        std::array<u32, 2> held{};
     } native_turn_stats{};
-    bool native_turn_on{false}; // vr_native_turn.h: the warp's pipelines ready (InitLateWarp)
+    std::optional<s64> pending_native_turn; // initial enable or resume after snap
+    s64 native_turn_format{};
+    bool native_turn_retiring{};
+    bool native_turn_on{false}; // pipelines ready, independent of the live switch
     // NoteLateRoom, per 5 s: each edge's use per warp, warps past the capture's edge, the room.
     struct LateRoom {
         std::array<std::vector<float>, 4> used{};
@@ -30955,8 +31277,8 @@ bool OpenXRPresenter::CopyStereoFrame(vk::CommandBuffer command_buffer, const St
 }
 
 bool OpenXRPresenter::RecordStereoCopy(vk::CommandBuffer command_buffer, const StereoEyes& eyes,
-                                       const VR::FrameTag& tag) {
-    return impl && impl->RecordStereoCopy(command_buffer, eyes, tag);
+                                       const VR::FrameTag& tag, MasterSemaphore& draw_gpu) {
+    return impl && impl->RecordStereoCopy(command_buffer, eyes, tag, draw_gpu);
 }
 
 void OpenXRPresenter::RecordUiCopy(vk::CommandBuffer command_buffer, const UiFrame& ui,
@@ -31064,7 +31386,8 @@ bool OpenXRPresenter::CopyStereoFrame(vk::CommandBuffer, const StereoEyes&, vk::
                                       vk::Extent2D, const VR::FrameTag&, MasterSemaphore&) {
     return false;
 }
-bool OpenXRPresenter::RecordStereoCopy(vk::CommandBuffer, const StereoEyes&, const VR::FrameTag&) {
+bool OpenXRPresenter::RecordStereoCopy(vk::CommandBuffer, const StereoEyes&, const VR::FrameTag&,
+                                       MasterSemaphore&) {
     return false;
 }
 void OpenXRPresenter::PublishStereo(MasterSemaphore*, u64) {}

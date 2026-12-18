@@ -35,6 +35,7 @@ fs::path Write(const fs::path &path, const std::string &text,
 std::wstring Quote(std::wstring_view text);
 fs::path NormalizeSaveHome(const fs::path &path);
 fs::path GameExecutable(const fs::path &path);
+void CheckGameLibrary(const fs::path &game_root);
 enum class StereoChoice { Auto, Dibr, Native };
 inline constexpr const char* StereoLabel(StereoPreset preset) {
     return preset == StereoPreset::Dibr ? "Simplified Rendering" : "Native stereo";
@@ -77,6 +78,7 @@ std::string GameSupportInfo(const fs::path &eboot);
 // A path as the game can read it: shadPS4's narrow main() gets '?' for characters outside the
 // system code page, so such a path becomes its Windows short name (or this throws).
 std::wstring ArgumentPath(const fs::path &path);
+std::wstring GameArgumentPath(const fs::path &game);
 fs::path ExecutableDirectory();
 fs::path LocalAppData();
 struct Paths {
@@ -418,6 +420,11 @@ fs::path LogFile(const Paths &paths);
 std::vector<std::string> LogProblems(const Paths &paths, size_t max = 6);
 // The game has built its shaders at least once (user/cache/<serial>/profile.bin).
 bool ShaderCacheReady(const Paths &paths);
+// The game's compiled shaders on disk, in bytes (its own folders under user/cache only).
+uint64_t ShaderCacheBytes(const Paths &paths);
+// Removes them and returns the bytes freed. The game builds them again on its next start.
+// Throws while a game still holds its cache: nothing is removed then.
+uint64_t ClearShaderCache(const Paths &paths);
 // The active OpenXR runtime's name ("Oculus", "SteamVR"...), empty when none is set.
 std::string OpenXrRuntime();
 struct LaunchPlan {

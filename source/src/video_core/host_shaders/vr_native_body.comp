@@ -6,8 +6,8 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
-// Native turn warp (renderer_vulkan/vr_native_turn.h), every warp, per eye: the hunter's body mask
-// the warp (vr_native_turn.comp) reads, in two passes (push dims.w):
+// Native turn warp (renderer_vulkan/vr_native_turn.h), on mask changes, per eye: the hunter's body mask
+// the warp (vr_native_turn.frag) reads, in two specialized passes:
 //   0, classify: a texel is the body when its surface point lies in a held model's box or in one
 //      of his capsules
 //      (VrLate::BodyShapes in this eye's camera frame, above the floor plane; as
@@ -18,7 +18,8 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(constant_id = 0) const uint mask_pass = 0u;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2DArray inv_z_tex; // 1/z, the render's size, layer = eye
 layout(set = 0, binding = 1) uniform texture2D mask_in;        // grow: the classified mask
@@ -33,8 +34,9 @@ layout(set = 0, binding = 3, std140) uniform BodyCapsules {
 layout(push_constant) uniform Push {
     vec4 tan;   // the eye image's FOV: tan(left), tan(right), tan(up), tan(down)
     vec4 crop;  // the eye image in inv_z's pixels: offset x, y, size x, y
-    ivec4 dims; // the eye image's width, height, the eye (inv_z layer), the pass
-    vec4 body;  // x: 1 / the capsules' reach; y: grow reach (px); z: same-surface 1/z tolerance
+    ivec4 dims; // the eye image's width, height, the eye (inv_z layer), unused
+    vec4 body;  // x: 1 / the capsules' reach; y: reserved; z: same-surface 1/z tolerance
+    ivec4 rect; // half-open bounds including mask growth
 } pc;
 
 float InvZ(ivec2 p) {
@@ -80,29 +82,83 @@ bool InCapsule(ivec2 p, float w) {
     return false;
 }
 
+// One 4x9 block per 16x16 tile, relative to the active rectangle. The
+// first eight rows hold one bit per pixel. The last row holds occupancy.
+// All lanes participate at partial edges, with invalid pixels set to zero.
+shared uint bits[8];
+shared uint occupied;
+bool Classified(ivec2 p) {
+    const ivec2 local = p - pc.rect.xy;
+    const ivec2 block = (local >> 4) * ivec2(4, 9);
+    const uint lane = uint((local.y & 15) * 16 + (local.x & 15));
+    const ivec2 addr = block + ivec2((lane >> 3) & 3u, lane >> 5);
+    const uint packed = uint(texelFetch(mask_in, addr, 0).r * 255.0 + 0.5);
+    return (packed & (1u << (lane & 7u))) != 0u;
+}
+
+// Fixed offsets let the compiler fold address arithmetic and avoid
+// dynamically indexing a private direction array in the inner loop.
+bool Matches(ivec2 n, float w) {
+    return all(greaterThanEqual(n, pc.rect.xy)) && all(lessThan(n, pc.rect.zw)) &&
+           Classified(n) && abs(InvZ(n) - w) <= pc.body.z * w;
+}
+
+bool Ring(ivec2 p, float w, int r, int d) {
+    return Matches(p + ivec2( r,  0), w) || Matches(p + ivec2( d,  d), w) ||
+           Matches(p + ivec2( 0,  r), w) || Matches(p + ivec2(-d,  d), w) ||
+           Matches(p + ivec2(-r,  0), w) || Matches(p + ivec2(-d, -d), w) ||
+           Matches(p + ivec2( 0, -r), w) || Matches(p + ivec2( d, -d), w);
+}
+
 void main() {
-    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= pc.dims.x || p.y >= pc.dims.y) {
+    const ivec2 p = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    const bool valid = all(lessThan(p, pc.rect.zw));
+    const uint lane = gl_LocalInvocationIndex;
+    if (mask_pass == 0u) {
+        if (lane < 8u) bits[lane] = 0u;
+        barrier();
+        if (valid && InCapsule(p, InvZ(p))) atomicOr(bits[lane >> 5], 1u << (lane & 31u));
+        barrier();
+        const ivec2 block = ivec2(gl_WorkGroupID.xy) * ivec2(4, 9);
+        if (lane < 32u) {
+            const uint b = (bits[lane >> 2] >> (8u * (lane & 3u))) & 255u;
+            imageStore(mask_out, block + ivec2(lane & 3u, lane >> 2), vec4(float(b) / 255.0));
+        } else if (lane == 32u) {
+            uint any_hit = 0u;
+            for (int i = 0; i < 8; ++i) any_hit |= bits[i];
+            imageStore(mask_out, block + ivec2(0, 8), vec4(any_hit == 0u ? 0.0 : 1.0));
+        }
+        return;
+    }
+    if (lane == 0u) occupied = 0u;
+    barrier();
+    // A 12-pixel search reaches at most one tile away. Check 9 flags
+    // cooperatively before any expensive per-pixel depth/neighbor probes.
+    if (lane < 9u) {
+        const ivec2 tile = ivec2(gl_WorkGroupID.xy) + ivec2(lane % 3u, lane / 3u) - ivec2(1, 1);
+        const ivec2 origin = pc.rect.xy + ivec2(gl_WorkGroupSize.xy) * tile;
+        if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(origin, pc.rect.zw)) &&
+            texelFetch(mask_in, tile * ivec2(4, 9) + ivec2(0, 8), 0).r > 0.0) {
+            atomicOr(occupied, 1u);
+        }
+    }
+    barrier();
+    if (!valid) return;
+    if (occupied == 0u) {
+        imageStore(mask_out, p, vec4(0.0));
         return;
     }
     const float w = InvZ(p);
     bool body = false;
-    if (pc.dims.w == 0) {
-        body = InCapsule(p, w);
-    } else if (texelFetch(mask_in, p, 0).r > 0.5) {
+    if (Classified(p)) {
         body = true;
     } else if (w > 0.0 && w >= pc.body.x) {
-        const int reach = int(pc.body.y);
-        for (int r = 4; r <= reach && !body; r += 4) {
-            for (int k = 0; k < 8 && !body; ++k) {
-                const float a = float(k) * 0.78539816;
-                const ivec2 n = p + ivec2(round(vec2(cos(a), sin(a)) * float(r)));
-                if (any(lessThan(n, ivec2(0))) || any(greaterThanEqual(n, pc.dims.xy))) {
-                    continue;
-                }
-                if (texelFetch(mask_in, n, 0).r > 0.5 && abs(InvZ(n) - w) <= pc.body.z * w) {
-                    body = true;
-                }
+        // Share one eight-tap search across the three rings. The axial
+        // steps are 4, 8, 12 pixels and the rounded diagonals are 3, 6, 8.
+        for (int i = 1; i <= 3; ++i) {
+            if (Ring(p, w, 4 * i, min(3 * i, 8))) {
+                body = true;
+                break;
             }
         }
     }

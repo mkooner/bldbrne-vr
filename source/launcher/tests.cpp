@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
+#include "mods.h"
 #include "controls_guide.h"
 #include "core/vr/controls_view.h"
 #include "core/vr/native_views.h"
@@ -208,6 +209,49 @@ int main() {
         Check(Read(config).empty(), "reset clears overrides");
         const auto game_folder = root / "game folder";
         fs::create_directories(game_folder / "sce_sys");
+        const auto module = fs::path("sce_module") / "libc.prx";
+        fs::create_directories(game_folder / "sce_module");
+        Write(game_folder / module, "fixture");
+        {
+            const auto base = root / "CUSA03173";
+            const auto update = root / "CUSA03173-UPDATE";
+            const auto patch = root / "CUSA03173-patch";
+            const auto exe = update / "eboot.bin";
+            fs::create_directories(update / "sce_module");
+            Write(exe, "fixture");
+            Throws([&] { CheckGameLibrary(Mods::GameRoot(exe)); }, "update alone needs base libc");
+            fs::create_directories(patch / "sce_module");
+            Write(patch / module, "patch");
+            fs::create_directory(base);
+            Throws([&] { CheckGameLibrary(Mods::GameRoot(exe)); }, "-UPDATE hides -patch");
+            Write(base / module, "base");
+            CheckGameLibrary(Mods::GameRoot(exe));
+            Write(update / module, "");
+            Throws([&] { CheckGameLibrary(base); }, "empty override hides valid base");
+            Write(update / module, "update");
+            HANDLE held = CreateFileW((update / module).c_str(), GENERIC_READ, 0, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(held != INVALID_HANDLE_VALUE, "hold update library exclusively");
+            bool locked_diagnosed = false;
+            try {
+                CheckGameLibrary(base);
+            } catch (const std::runtime_error &error) {
+                locked_diagnosed = std::string_view(error.what()).find(PathText(update / module)) !=
+                                   std::string_view::npos;
+            }
+            CloseHandle(held);
+            Check(locked_diagnosed, "locked update names the unreadable override");
+            CheckGameLibrary(base);
+            const auto mods = root / "CUSA03173-mods";
+            Write(mods / module, "");
+            Throws([&] { CheckGameLibrary(base); }, "loose mods take priority over update");
+            fs::remove(mods / module);
+            fs::remove(base / module);
+            fs::rename(update, root / "aside");
+            CheckGameLibrary(base);
+            Write(root / "packed.zar", "fixture");
+            CheckGameLibrary(root / "packed");
+        }
         // The audited frame-limiter bytes at their file offsets; zeros elsewhere.
         const auto limiter_offset = std::streamoff(0x28eb0) + 0x02434ADA - 0x400000;
         {
@@ -1014,8 +1058,33 @@ int main() {
         SetEnvironmentVariableW(L"BBVR_BENCHMARK_INPUT_LOCK", L"1");
         SetEnvironmentVariableW(L"BBVR_SHADER_CACHE_ROOT", L"C:/unrelated-cache");
         {
+            // A valid 1.09 eboot and SFO can come from the update alone.
+            const auto base = root / "split" / "CUSA03173";
+            const auto update = root / "split" / "CUSA03173-UPDATE";
+            fs::create_directories(update / "sce_sys");
+            fs::copy_file(game_folder / "eboot.bin", update / "eboot.bin");
+            WriteParamSfo(update / "sce_sys" / "param.sfo", "01.09", "CUSA03173", "01.00");
+            auto split = profile;
+            split.game = PathText(update);
+            const auto config_before = Read(paths.Config());
+            bool diagnosed = false;
+            try {
+                Prepare(split, paths);
+            } catch (const std::runtime_error &error) {
+                diagnosed = std::string_view(error.what()).find("sce_module/libc.prx") !=
+                            std::string_view::npos;
+            }
+            Check(diagnosed && Read(paths.Config()) == config_before,
+                  "update alone is diagnosed before writing launch settings");
+            Write(base / module, "base");
+            Check(!Prepare(split, paths).executable.empty(),
+                  "paired update can launch with libc only in the base game");
+        }
+        {
             const auto base_game = root/"base game";
             fs::create_directories(base_game/"sce_sys");
+            fs::create_directories(base_game/"sce_module");
+            Write(base_game / module, "fixture");
             fs::copy_file(GameExecutable(Path(profile.game)), base_game/"eboot.bin");
             WriteParamSfo(base_game/"sce_sys"/"param.sfo", "01.00", "CUSA00900");
             const auto folder = root/"separate DLC"/"renamed";
@@ -1627,7 +1696,8 @@ int main() {
                         mine.push_back(&row);
                 for (const int r : tab.AllRows()) {
                     const auto &game = rows[size_t(r)];
-                    if (std::string_view(game.id) == "smooth_motion")
+                    if (std::string_view(game.id) == "smooth_motion" ||
+                        std::string_view(game.id) == "native_turn_warp")
                         continue;
                     Check(next < mine.size() && mine[next]->id &&
                               std::string_view(mine[next]->id) == game.id,
@@ -1696,6 +1766,12 @@ int main() {
                     return row;
             throw std::runtime_error(std::string("no row for ") + key);
         };
+        const auto turn = row_of("native_turn_warp");
+        Check(std::string_view(turn.category) == "Graphics" && turn.group &&
+                  std::string_view(turn.group) == "Headset" && turn.options.size() == 2 &&
+                  CodeDefault("native_turn_warp") == "0" &&
+                  VR::Page::RowIndex("native_turn_warp") >= 0,
+              "live stick turning shares its setting with Graphics > Headset");
         const auto drs = row_of("dynamic_resolution");
         Check(std::string_view(drs.category) == "Graphics" && drs.options.size() == 2 &&
                   CodeDefault("dynamic_resolution") == "1" && VR::Page::RowIndex("dynamic_resolution") < 0,
@@ -2069,6 +2145,18 @@ int main() {
             if (!argument.empty())
                 Check(fs::equivalent(fs::path(argument), unicode),
                       "representable launch paths still point at the game");
+            const auto split = unicode.parent_path() / "CUSA03173-UPDATE" / "eboot.bin";
+            fs::create_directories(split.parent_path());
+            Write(split, "fixture");
+            const auto base = unicode.parent_path() / "CUSA03173";
+            Write(base / module, "base");
+            if (!argument.empty()) {
+                const fs::path passed = GameArgumentPath(split);
+                Check(passed.parent_path().filename() == "CUSA03173-UPDATE" &&
+                          fs::equivalent(passed, split) && fs::equivalent(Mods::GameRoot(passed), base),
+                      "short paths retain the update suffix and resolve the same base");
+                CheckGameLibrary(Mods::GameRoot(passed));
+            }
         }
         Check(SameValue("0.50", "0.5") && SameValue("true", "1") && SameValue("false", "0") &&
                   !SameValue("1", "true") && !SameValue("look_down", "always"),
@@ -2263,6 +2351,44 @@ int main() {
             fs::create_directories(logs.User() / "cache" / "CUSA03173");
             std::ofstream(logs.User() / "cache" / "CUSA03173" / "profile.bin") << "x";
             Check(ShaderCacheReady(logs), "shader cache found");
+            // Clear shader cache: the game folders' shaders only, and all or nothing.
+            const auto cache = logs.User() / "cache";
+            std::ofstream(cache / "CUSA03173" / "0x1_0.spv") << "12345";
+            fs::create_directories(cache / "CUSA03173" / "pack");
+            std::ofstream(cache / "CUSA03173" / "pack" / "blobs.bin") << "1234";
+            fs::create_directories(cache / "CUSA00900"); // (another title, no profile.bin yet)
+            std::ofstream(cache / "CUSA00900" / "0x2_0.spv") << "12";
+            for (const char *other : {"red-zone", "zar_meta", "vr-dlss"}) {
+                fs::create_directories(cache / other);
+                std::ofstream(cache / other / "keep.bin") << "keep";
+            }
+            Check(ShaderCacheBytes(logs) == 12, "the shader cache's size counts the game folders only");
+            {
+                // As a running game holds it: no sharing.
+                const HANDLE held = CreateFileW((cache / "CUSA03173" / ".bbvr-cache.lock").c_str(),
+                                                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                                FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool refused = false;
+                try {
+                    ClearShaderCache(logs);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                Check(held != INVALID_HANDLE_VALUE && refused && ShaderCacheReady(logs) &&
+                          fs::is_regular_file(cache / "CUSA03173" / "0x1_0.spv") &&
+                          fs::is_regular_file(cache / "CUSA00900" / "0x2_0.spv"),
+                      "a running game's shader cache is left whole");
+                CloseHandle(held);
+            }
+            Check(ClearShaderCache(logs) == 12, "clearing reports the bytes freed");
+            Check(!ShaderCacheReady(logs) && !fs::exists(cache / "CUSA03173") &&
+                      !fs::exists(cache / "CUSA00900"),
+                  "the shader cache is gone");
+            Check(fs::is_regular_file(cache / "red-zone" / "keep.bin") && fs::is_regular_file(cache / "zar_meta" / "keep.bin") &&
+                      fs::is_regular_file(cache / "vr-dlss" / "keep.bin"),
+                  "the other cached data stays");
+            Check(ClearShaderCache(logs) == 0 && ShaderCacheBytes(logs) == 0,
+                  "clearing an empty shader cache is fine");
         }
 
         // Save backups: made, not repeated, pruned, restored.

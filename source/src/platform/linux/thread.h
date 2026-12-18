@@ -13,19 +13,19 @@
 // else to tell threads apart by.
 namespace Linux {
 
-// Levels under 0 need a right most users do not have: SDL then asks RealtimeKit for them. False:
-// refused, and the thread runs as before. VR_THREAD_PRIORITY=0: no change at all (A/B tests).
-inline bool SetThisThreadNice(int level) {
+// Levels under 0 need a right most users do not have: SDL then asks RealtimeKit for them. Refused,
+// the thread runs as before. VR_THREAD_PRIORITY=0: no change at all (A/B tests).
+inline void SetThisThreadNice(int level) {
     static const bool on = [] {
         const char* const value = std::getenv("VR_THREAD_PRIORITY");
         return !(value && *value == '0');
     }();
-    return !on || SDL_SetLinuxThreadPriority(gettid(), level);
-}
-
-// A helper thread's level (0 and up), which needs no right and no one to ask.
-inline void SetThisHelperNice(int level) {
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), level);
+    if (!on) return;
+    if (level < 0) {
+        SDL_SetLinuxThreadPriority(gettid(), level);
+    } else {
+        setpriority(PRIO_PROCESS, 0, level);
+    }
 }
 
 // Sleeps until `spin` before the deadline, then waits it out awake.

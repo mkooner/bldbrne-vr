@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
-// Guarded reads (video_core/native_stereo/speculative_read.h): a bad read fails, all else is a fault.
+// Guarded reads (platform/linux/speculative_read.h): a bad read fails, all else is a fault.
 #include <atomic>
 #include <csignal>
 #include <sys/mman.h>
@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include <vector>
 #include "check.h"
-#include "video_core/native_stereo/speculative_read.h"
+#include "platform/linux/speculative_read.h"
 namespace {
 void Handler(int sig, siginfo_t*, void* context) {
     ScratchDraw::RecoverSpeculativeRead(sig, context);

@@ -82,9 +82,6 @@ struct HeadState {
 // Orientation the game camera was driven with for one camera update.
 struct CameraRecord {
     u64 id{};
-    // When this update's heading took the smooth turn up to (its last TakeSmoothTurn; 0 = none):
-    // the stick's turn after it is not in the frame (StickTurnBetween).
-    s64 turn_taken_ns{0};
     bool driven{false};   // true when the camera was driven by the headset
     u8 s1_render_drop{};  // draw copy only: percentage removed from each input dimension
     u8 s1_previous_drop{}; // draw copy only: the last flip's s1_render_drop (what the game's
@@ -106,7 +103,7 @@ struct CameraRecord {
     // flight through a recenter is moved into the new space with SpaceShiftBetween.
     u32 space_serial{0};
     float vfov{};         // vertical game FOV in radians used for this update
-    float aspect{};       // the game's render aspect (render camera +0x54), 0 = unknown
+    float aspect{};       // render aspect (native remap uses the same fallback as vfov), 0 = unknown
     float ipd{};          // eye distance in meters the cameras were placed with (EffectiveIpd)
     u32 turn_serial{};    // changes on every artificial turn / camera takeover
     s32 eye{-1};          // stereo_mode 1: eye the render camera was placed for (-1 = mono)
@@ -330,8 +327,28 @@ struct Settings {
     float late_warp_steady_mm{2.0f};   // 0 .. 10
     float pitch_limit_up_deg{80.0f};
     float pitch_limit_down_deg{80.0f};
-    float snap_turn_deg{30.0f}; // 0 = smooth turn
-    float smooth_turn_deg_per_s{120.0f};
+    // The in-headset pages can change these while the camera, draw and XR
+    // threads read them. Copy the value when taking a settings snapshot.
+    template <typename T>
+    struct LiveValue {
+        explicit LiveValue(T initial) : value(initial) {}
+        LiveValue(const LiveValue& other) : value(other.Load()) {}
+        LiveValue& operator=(const LiveValue& other) {
+            Store(other.Load());
+            return *this;
+        }
+        T Load() const {
+            return value.load(std::memory_order_relaxed);
+        }
+        void Store(T next) {
+            value.store(next, std::memory_order_relaxed);
+        }
+
+    private:
+        std::atomic<T> value;
+    };
+    LiveValue<float> snap_turn_deg{30.0f}; // 0 = smooth turn
+    LiveValue<float> smooth_turn_deg_per_s{120.0f};
     s32 pose_lag_frames{0}; // camera updates between camera tick and GPU frame boundary
     float camera_stale_ms{500.0f};
     // A gap longer than camera_stale_ms where the game camera stayed put (a hitch: a shader
@@ -367,20 +384,9 @@ struct Settings {
     // the game camera's own motion (walking, smooth and lock-on turns) between its updates, the
     // hunter's own body (arms, weapons, legs) staying put; none across snap turns, camera changes,
     // teleports, recenters, menus and cinematics, never past one frame. 0 = head motion only.
-    bool late_warp_motion{true};
-    // native_turn_warp (renderer_vulkan/vr_native_turn.h; with late_warp_motion; VR_NATIVE_WARP=0/1
-    // overrides): native stereo's eyes warped again every XR frame, the world turned with the game
-    // camera (stick turns) and the hunter's body (his body capsules) left where it was drawn, in place of
-    // NativeTurnFollow's whole-picture turn. On by default since the owner's headset test
-    // (2026-12-15: "ghosting mostly gone"; a pistol's far rim still turns with the world).
-    bool native_turn_warp{true};
-    // stick_turn_instant (native stereo): smooth stick turns start and stop at once, like head
-    // turns. Each native frame goes up turned by the stick's turn since its camera update
-    // (OpenXRPresenter::NativeTurnFollow; the game's frames trail the stick by ~60 ms), the
-    // camera draws fov_margin_deg of spare view round the eyes for it (no tight frustum: about
-    // -5% fps, ~20% fewer pixels per degree at the same resolution) and the camera updates take
-    // the stick's exact turn (StickTurnBetween). 0 = as before 2026-12-15.
-    bool stick_turn_instant{false};
+    LiveValue<bool> late_warp_motion{true};
+    // Experimental per-refresh stick-turn correction for native stereo. Requires motion.
+    LiveValue<bool> native_turn_warp{false};
     // black_probe (renderer_vulkan/vr_black_probe.h, a diagnostic): log/black-probe.txt records
     // headset images whose bottom half is black, by stage. 0 by default (nothing recorded).
     bool black_probe{false};
@@ -783,10 +789,10 @@ struct Settings {
     // attack takes HP (in over 60 ms, out over hit_vignette_fade_ms; 70% .. 100% of the strength by the HP lost,
     // full from a quarter of max HP). Never for HP lost without a hit (poison, toxic, ...).
     bool hit_vignette{true};
-    // Dodge glow (VR overlay, core/vr/dodge_glow.h): while a quick lean or duck protects the
+    // Dodge glow (VR overlay, core/vr/dodge_glow.h): while a full lean or duck protects the
     // hunter, a soft blue glow at the edge of the view on the side the head went (right, left, the
     // bottom for a duck or a lean back), whatever he holds. 0: only the Blade of Mercy
-    // and Rakuyo split in two show theirs. The breath of air with it always plays.
+    // and Rakuyo split in two show theirs. The sound plays once per full lean or duck.
     bool dodge_glow{true};
     float hit_vignette_strength{0.3f}; // opacity at the edge of the view, 0 .. 1
     std::array<float, 3> hit_vignette_color{0.8f, 0.05f, 0.04f}; // display colour (sRGB) 0 .. 1
@@ -1302,7 +1308,7 @@ struct Settings {
     // m/s head speed (1.3 until 2026-10-27, 1.18 until 2026-11-01, 1.12 until 2026-11-08, 1.08
     // and then 1.07 until 2026-11-10, 1.04 until 2026-11-17, 1.00 until 2026-11-20)
     float lean_dodge_speed{Lean::DefaultSpeed};
-    float lean_dodge_dist_m{0.11f}; // head travel within 250 ms (0.15, then 0.12 until 2026-11-08)
+    float lean_dodge_dist_m{Lean::DefaultDistance}; // head travel within 250 ms (0.15, then 0.12 until 2026-11-08)
     float lean_dodge_cooldown_ms{600.0f}; // between two lean dodges
     // Physical evasion (core/vr/bloodborne_evasion.h): your real lean, step and duck move the
     // hunter's hurtboxes (times evasion_gain), no dodge animation. Turns lean_dodge off.
@@ -1372,21 +1378,24 @@ struct Settings {
     bool lean_096_seen{false};
     bool lean_0925_seen{false}; // migrated the previous 0.96 m/s default once
     bool lean_0895_seen{false}; // migrated the previous 0.925 m/s default once
+    bool lean_0875_seen{false}; // migrated the old lean speed and travel independently
     // the one-time lean_iframes_cooldown_ms 480 -> 470 migration ran
     bool lean_cd_470_seen{false};
     bool heavy_130_seen{false}; // the one-time heavy_windup_deg 110 -> 130 migration ran
-    float lean_iframes_cooldown_ms{470.0f}; // (480 until 2026-11-20: "the cooldown is 0.47s")
-    // Duck i-frames (the tester 2026-10-26: 125 ms; 135 from 2026-11-10; 145 from 2026-11-20): a quick duck of the head
+    // (480 until 2026-11-20: "the cooldown is 0.47s"; 470 until 2026-12-17, once the reworked lean
+    // reached its full 280 ms more easily: the user, "make the cooldown 500ms")
+    float lean_iframes_cooldown_ms{500.0f};
+    bool lean_cd_500_seen{false}; // the one-time lean_iframes_cooldown_ms 470 -> 500 migration ran
+    // Duck i-frames: a quick duck of the head
     // (core/vr/lean_dodge.h DuckDetector: the neck pivot down at least duck_speed and 18 cm) makes
     // the hunter invulnerable for this many ms of game time (0 .. 300, 0 = off), through the lean's
     // grant and sharing its lean_iframes_cooldown_ms. Standing, motion controls; vr.ini only.
-    s32 duck_iframes_ms{145};
+    s32 duck_iframes_ms{Lean::DefaultDuckMs};
     // The duck's speed down (m/s, averaged over 60 ms; 0.5 .. 3): Lean::DuckConfig::speed.
-    // (1.3 until 2026-11-20, the user: "a tiny tiny bit easier to trigger (speed wise)". Not 1.25:
-    // the bends to look low of the 2026-10-27 run reached 1.25 m/s, and those must not fire.)
-    float duck_speed{1.27f};
+    float duck_speed{Lean::DefaultDuckSpeed};
     // the one-time duck_speed 1.3 -> 1.27 and duck_iframes_ms 135 -> 145 migration ran
     bool duck_127_seen{false};
+    bool duck_124_seen{false}; // migrated the previous 1.27 m/s and 145 ms defaults once
     // Attacks through dodges (core/vr/anim_classes.h GateOut::dodge_attack): a physical swing or a
     // gun shot works at any moment of a backstep, quickstep or roll (the dodge plays on; 0 = they
     // wait for the dodge's own attack window, as the game). dodge_attack_iframes=0: the dodge's
@@ -1902,13 +1911,6 @@ void AddTurn(float radians); // + = turn right
 // last (core/vr/smooth_turn.h), so every game frame gets its share whatever the phase between the
 // XR frames and the game's (queued per XR frame, updates alternated 0 and two frames' turn).
 void SetSmoothTurnRate(float radians_per_second);
-// The smooth turn's stick turn (radians, + = right) from `from_ns` to `to_ns` (steady clock; a
-// time after the last published rate continues it while it is fresh, SmoothTurn::StaleNs), from
-// the rates published by SetSmoothTurnRate over the last ~0.7 s. NaN: not known (the game owns
-// the camera, no history back to `from_ns`).
-[[nodiscard]] float StickTurnBetween(s64 from_ns, s64 to_ns);
-// When SetSmoothTurnRate last published (steady clock; 0 = never).
-[[nodiscard]] s64 LastStickRateNs();
 // The arms' pose copy (core/vr/bloodborne_body.cpp Gather), before this game frame's camera
 // update: the turn queued so far is claimed for this frame (`claim`; a stereo pair's second eye
 // takes no new one), and the camera update applies exactly the claimed turn, so the arms are
@@ -2182,6 +2184,8 @@ void SetFrameRecord(u64 id);
 [[nodiscard]] bool FlipTagTest();
 // Camera record `id` while it is still in the record ring (the last 64 camera updates).
 [[nodiscard]] bool GetRecord(u64 id, CameraRecord& record);
+// A continuous change in game heading in this camera update or the previous one.
+[[nodiscard]] bool RecentNativeTurn(u64 id);
 // The newest camera update's head yaw (radians, tracking space, + = turned left) while the
 // headset drives the camera; false otherwise (menus, cinematics, the virtual screen).
 [[nodiscard]] bool NewestHeadYaw(float& yaw);
@@ -2360,8 +2364,9 @@ enum class InjectResult : u32 {
     Disabled,    // the hook disabled itself (sanity check failed); later gestures fall back
 };
 [[nodiscard]] const char* InjectResultName(InjectResult result);
-// Input thread: queues one injection. False while another request is outstanding.
-[[nodiscard]] bool RequestInject();
+// Input thread: queues one injection for self (zero) or the specified partner contact.
+// False while another request is outstanding.
+[[nodiscard]] bool RequestInject(u64 partner_token = 0);
 // Input thread: the answer to the last request (Pending until there is one). A request the
 // player update has not taken within the timeout is expired here and answered with Expired.
 [[nodiscard]] InjectResult PollInjectResult();
@@ -2381,7 +2386,7 @@ void NotePlayerUpdate();
 void SetRemoCutscene(bool playing);
 [[nodiscard]] bool RemoCutscenePlaying();
 // Takes the pending request; `expired` = it is older than the timeout (answer Expired).
-[[nodiscard]] bool TakeInjectRequest(bool& expired);
+[[nodiscard]] bool TakeInjectRequest(bool& expired, u64& partner_token);
 void FinishInjectRequest(InjectResult result);
 
 // ---- Heal feedback (the heal vignette) ------------------------------------------------

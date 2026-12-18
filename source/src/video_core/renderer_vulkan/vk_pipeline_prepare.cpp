@@ -182,7 +182,7 @@ void InitializeWorker() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #elif defined(__linux__)
-    Linux::SetThisHelperNice(5);
+    Linux::SetThisThreadNice(5);
 #endif
 }
 } // namespace
@@ -219,10 +219,11 @@ u64 PipelineCache::PrepVerifyInterval() {
 std::optional<PrepProgramResult> PipelineCache::PrepareProgram(const PrepStageRequest& request, PrepWorker& worker) {
     std::shared_lock lock(programs_mutex, std::try_to_lock);
     if (!lock) return {};
-    return PrepareProgramLocked(request, worker);
+    return PrepareProgramLocked(request, worker, nullptr);
 }
 
-std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(const PrepStageRequest& request, PrepWorker& worker) {
+std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
+    const PrepStageRequest& request, PrepWorker& worker, PipelineSelection* selected) {
     using Shader::SwStage;
     // Tessellation reads a separate constant buffer; geometry carries copy-shader spans.
     // Until those inputs are owned, they take the ordinary selector's fallback.
@@ -323,9 +324,14 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(const PrepS
     // Its own resources (Program::Module::info): prepared from the program's, they would not be
     // its; the draw selects it the ordinary way.
     if (module->info) return {};
+    // Copy directly into the worker's selection while the module is locked.
+    // The verification-only caller needs just the result, and fragments have no position inputs.
+    if (selected && request.stage != Shader::HwStage::Fragment) {
+        selected->SetOutputs(request.stage, request.logical_stage, module->outputs);
+    }
     return PrepProgramResult{module->id, // the permutation's id, as GetProgram returns it
                              &program.info, &owned, module->module, module->spec.fetch_shader_data,
-                             std::move(fetch_source), module->vertex_output_locations};
+                             std::move(fetch_source)};
 }
 
 namespace {
@@ -393,17 +399,13 @@ void SetIdlePriority() {
     }();
     SetThreadPriority(GetCurrentThread(), priority);
 #elif defined(__linux__)
-    // The same steps as nice levels (Linux keeps them per thread).
-    static const int nice_level = [] {
-        const char* v = std::getenv("FAST_PREP_PRIORITY");
-        switch (v ? std::atoi(v) : 0) {
-        case 1: return 10;
-        case 2: return 5;
-        case 3: return 0;
-        default: return 19;
-        }
-    }();
-    Linux::SetThisHelperNice(nice_level);
+    const char* value = std::getenv("FAST_PREP_PRIORITY");
+    switch (value ? std::atoi(value) : 0) {
+    case 1: Linux::SetThisThreadNice(10); break;
+    case 2: Linux::SetThisThreadNice(5); break;
+    case 3: break;
+    default: Linux::SetThisThreadNice(19); break;
+    }
 #endif
 }
 // FAST_PREP_WORKERS: preparation worker count, 1..6 (default 2).
@@ -1289,7 +1291,7 @@ bool PipelineCache::PrepareGraphicsStage(PipelineSelection& selected, Shader::Hw
         return false;
     request.runtime = BuildRuntimeInfo(selected, stage, logical, view_mask);
     request.start = binding;
-    auto prepared = PrepareProgramLocked(request, context.worker);
+    auto prepared = PrepareProgramLocked(request, context.worker, &selected);
     if (!prepared)
         return false;
     auto& info = prepared->inputs->info;
@@ -1303,8 +1305,6 @@ bool PipelineCache::PrepareGraphicsStage(PipelineSelection& selected, Shader::Hw
     context.fetch[index] = std::move(prepared->fetch_source);
     selected.infos[index] = &info;
     selected.modules[index] = prepared->module;
-    if (logical == Shader::SwStage::Vertex)
-        selected.vertex_output_locations = prepared->vertex_output_locations;
     selected.graphics_key.stage_hashes[index] = prepared->hash;
     if (prepared->fetch)
         selected.fetch_shader = std::move(prepared->fetch);

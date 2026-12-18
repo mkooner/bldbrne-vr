@@ -920,7 +920,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(u32 view_mask, Asy
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, selection.graphics_key, *pipeline_cache, selection.infos,
             selection.runtime_infos, selection.fetch_shader, selection.modules, sdata, false,
-            selection.vertex_output_locations);
+            selection.positions, selection.vertex_output_locations);
 
         // Not the probe's, nor a motion variant with its buffers' addresses baked in (without
         // VrPushData: this process's allocations).
@@ -1821,8 +1821,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         if (PrepVerifyInterval() || FastRender::On(GraphicsPrepBit))
             OnProgramSelected(program, index, runtime_info, selection_start);
         const auto& module = program.modules[index];
-        if (sw_stage == SwStage::Vertex)
-            selection.vertex_output_locations = module.vertex_output_locations;
+        selection.SetOutputs(stage, sw_stage, module.outputs);
         // A permutation with resources of its own (Program::Module::info): its Info, with this
         // draw's user data as the program's got (a recording packet's own copy aside).
         Shader::Info* stage_info = &program.info;
@@ -1860,12 +1859,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         ShaderRecord::Commit(perm_id); // VR_SHADER_RECORD
         // Physical motion-buffer addresses are process/device allocations, never disk data: a
         // motion permutation is written only when the draw pushes them (VrPushData).
+        const ShaderOutputs outputs{program->info};
         if (!runtime_info.vr_motion.Baked()) {
             RegisterShaderBinary(std::move(spv), perm_id, params.hash, 0);
             RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_id, 0,
-                               program->info.vertex_output_locations);
+                               outputs);
         }
-        program->AddPermut(module, std::move(spec), perm_id, program->info.vertex_output_locations);
+        program->AddPermut(module, std::move(spec), perm_id, outputs);
         auto* published = program.get();
         {
             std::unique_lock lock(programs_mutex);
@@ -1958,7 +1958,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
         ShaderRecord::Commit(perm_id); // VR_SHADER_RECORD
-        const u64 outputs = new_info.vertex_output_locations;
+        const ShaderOutputs outputs{new_info};
         auto own = OwnResources(std::move(new_info), info, perm_idx);
 
         if (cacheable && !runtime_info.vr_motion.Baked()) {
@@ -1981,7 +1981,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
         ShaderRecord::Commit(perm_id); // VR_SHADER_RECORD
-        const u64 outputs = new_info.vertex_output_locations;
+        const ShaderOutputs outputs{new_info};
         auto own = OwnResources(std::move(new_info), info, perm_idx);
         if (!runtime_info.vr_motion.Baked()) {
             RegisterShaderBinary(std::move(spv), perm_id, params.hash, perm_idx);

@@ -417,10 +417,10 @@ struct RuntimeInfo {
         HwComputeRuntimeInfo cs;
     } hw;
 
-    void Initialize(HwStage stage, SwStage l_stage) {
+    void Initialize(HwStage stage, SwStage sw_stage) {
         memset(this, 0, sizeof(*this));
         this->hw_stage = stage;
-        this->sw_stage = l_stage;
+        this->sw_stage = sw_stage;
         if (stage == HwStage::Fragment) {
             hw.fs.num_samples = 1;
         }

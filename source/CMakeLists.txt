@@ -1032,6 +1032,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/dual_blades.h
          src/core/vr/lamp_light.h
          src/core/vr/cold_one.h
+         src/core/vr/cold_one_audio.cpp
          src/core/vr/cold_one_audio.h
          src/core/vr/kos_lights_data.h
          src/core/vr/kos_lights_icon.h
@@ -1222,7 +1223,6 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/cinematic_state.h
          src/core/vr/combat_channel.cpp
          src/core/vr/combat_channel.h
-         src/core/vr/held_hand.h
          src/core/vr/evasion.h
          src/core/vr/head_room.h
          src/core/vr/gfx_tile.h
@@ -1289,6 +1289,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/card_memory.h
          src/core/vr/card_tier.h
          src/core/vr/vr_session.h
+         src/core/vr/native_turn.h
+         src/core/vr/native_turn_prepare.h
          src/core/vr/bc7_decode.h
          src/core/vr/sky_textures.cpp
          src/core/vr/sky_textures.h
@@ -1591,6 +1593,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_platform.cpp
                src/video_core/renderer_vulkan/vk_platform.h
                src/video_core/renderer_vulkan/vk_presenter.cpp
+               src/video_core/renderer_vulkan/vk_flat_lamp.cpp
+               src/video_core/renderer_vulkan/vk_flat_lamp.h
                src/video_core/renderer_vulkan/vk_presenter.h
                src/video_core/native_stereo/native_stereo.cpp
                src/video_core/renderer_vulkan/vk_rasterizer.cpp
@@ -1659,7 +1663,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
     src/video_core/renderer_vulkan/vr_body_maps.cpp
     src/video_core/renderer_vulkan/vr_depth_pyramid.h
     src/video_core/renderer_vulkan/vr_depth_pyramid.cpp
+    src/video_core/renderer_vulkan/vr_held_bounds.h
     src/video_core/renderer_vulkan/vr_native_turn.h
+    src/video_core/renderer_vulkan/vr_native_turn_math.h
     src/video_core/renderer_vulkan/vr_native_turn.cpp
     src/video_core/renderer_vulkan/vr_shadow_edges.h
     src/video_core/renderer_vulkan/vr_shadow_edges.cpp
@@ -1876,11 +1882,13 @@ cmrc_add_resource_library(embedded-resources
         src/resources/vr/gun_reload.pcm
         src/resources/vr/gun_empty.pcm
         src/resources/vr/tool_empty.pcm
+        src/resources/vr/cold_one_sips.pcm
         src/resources/vr/beast_roar.brb
         src/resources/vr/call_beyond.brb
         src/resources/vr/executioner_glove.brb
         src/resources/vr/augur_creature.brb
         src/resources/vr/music_box_regal.dds
+        src/resources/vr/silencing_blank.dds
         src/resources/vr/chikage_scabbard.dds
         src/resources/vr/poison_knife.dds
         src/resources/vr/shaman_blade.dds
@@ -1893,6 +1901,9 @@ cmrc_add_resource_library(embedded-resources
 if(NOT ENABLE_TESTS)
 
 option(FRIENDS_SERVICE_TEST_DRIVER "Build the loopback Friends integration test entry point" OFF)
+option(BBVR_UDP_RELAY "Include the optional co-op UDP relay client" ${WIN32})
+set(BBVR_RELAY_PROFILE "" CACHE FILEPATH "Public 42-byte relay.public to pin in the game")
+set(BBVR_RELAY_HOST "" CACHE STRING "Host name the game looks the pinned relay's address up by")
 if(FRIENDS_SERVICE_TEST_DRIVER)
     set(SHADPS4_ENTRY_POINT tests/network/friends_service_main.cpp)
 else()
@@ -1916,6 +1927,30 @@ add_executable(shadps4
     src/sdl_window.cpp
 )
 
+if(FRIENDS_SERVICE_TEST_DRIVER)
+    target_compile_definitions(shadps4 PRIVATE BBVR_LOCAL_RELAY_TEST=1)
+endif()
+if(BBVR_UDP_RELAY)
+    target_compile_definitions(shadps4 PRIVATE BBVR_UDP_RELAY=1)
+    # No relay is set by default: BBVR_RELAY_PROFILE and BBVR_RELAY_HOST take a builder's own.
+    if(BBVR_RELAY_PROFILE)
+        file(READ "${BBVR_RELAY_PROFILE}" relay_profile LIMIT 43 HEX)
+        string(LENGTH "${relay_profile}" profile_length)
+        if(NOT profile_length EQUAL 84 OR NOT relay_profile MATCHES "^42424131")
+            message(FATAL_ERROR "Expected the public BBA1 relay profile")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BBVR_RELAY_PROFILE}")
+        target_compile_definitions(shadps4 PRIVATE BBVR_RELAY_PIN="${relay_profile}")
+        # The profile's address stays as the fallback. The pinned key is the trust anchor.
+        if(BBVR_RELAY_HOST)
+            if(NOT BBVR_RELAY_HOST MATCHES "^[A-Za-z0-9.-]+$")
+                message(FATAL_ERROR "BBVR_RELAY_HOST must be a plain host name")
+            endif()
+            target_compile_definitions(shadps4 PRIVATE BBVR_RELAY_HOST="${BBVR_RELAY_HOST}")
+        endif()
+    endif()
+endif()
+
 # ThinLTO for the emulator target only, not its dependencies.
 option(BBVR_THINLTO "Emulator ThinLTO" OFF)
 if(BBVR_THINLTO)
@@ -1935,7 +1970,7 @@ set(BBVR_PGO_SCOPE "VIDEO" CACHE STRING "PGO USE: VIDEO (renderer only, the defa
 set_property(CACHE BBVR_PGO_SCOPE PROPERTY STRINGS ALL VIDEO)
 if(NOT BBVR_PGO STREQUAL "OFF")
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT (MSVC OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-        message(FATAL_ERROR "PGO requires Clang (clang-cl on Windows, clang on Linux)")
+        message(FATAL_ERROR "PGO requires clang-cl on Windows or Clang on Linux")
     endif()
     if(BBVR_PGO STREQUAL "GENERATE")
         target_compile_options(shadps4 PRIVATE -fprofile-generate -fprofile-update=atomic)
@@ -1947,7 +1982,6 @@ if(NOT BBVR_PGO STREQUAL "OFF")
             target_link_directories(shadps4 PRIVATE "${bbvr_clang_resource}/lib/windows")
             target_link_options(shadps4 PRIVATE /NODEFAULTLIB:libcmt.lib)
         else()
-            # The driver adds the profile runtime itself (Arch: the compiler-rt package).
             target_link_options(shadps4 PRIVATE -fprofile-generate)
         endif()
     elseif(BBVR_PGO STREQUAL "USE")
@@ -1963,6 +1997,10 @@ if(NOT BBVR_PGO STREQUAL "OFF")
         # code): no size optimization of it (pgso), no cold function attribute, and its calls
         # inlined at the normal /O2 threshold, not the cold one (45). The same options again at
         # link time, where ThinLTO's backend optimizes and generates the code.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # The LLVM link options below require LLD.
+            target_link_options(shadps4 PRIVATE -fuse-ld=lld)
+        endif()
         set(scratch_pgo_neutral -pgso=false -pgo-cold-func-opt=default
             -inline-cold-callsite-threshold=225 -inlinecold-threshold=225)
         # A target's options are de-duplicated (SHELL: keeps each -mllvm pair); a source file's
@@ -2042,19 +2080,6 @@ if (BBVR_NO_LOGS)
     target_compile_definitions(shadps4 PRIVATE BBVR_NO_LOGS)
 endif()
 
-# core/vr/held_hand.h: a hand the runtime still shows but marks untracked and without a velocity
-# gets its speed from its positions, for up to a second. Always on Linux (Monado's PS VR2
-# controllers); on by choice elsewhere.
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(BBVR_HELD_HAND_DEFAULT ON)
-else()
-    set(BBVR_HELD_HAND_DEFAULT OFF)
-endif()
-option(BBVR_HELD_HAND "Take a hand's speed from its positions while the runtime gives none" ${BBVR_HELD_HAND_DEFAULT})
-if (BBVR_HELD_HAND OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(shadps4 PRIVATE BBVR_HELD_HAND=1)
-endif()
-
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     # Optional due to https://github.com/shadps4-emu/shadPS4/issues/1704
     if (ENABLE_USERFAULTFD)
@@ -2062,17 +2087,6 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     endif()
 
     target_link_libraries(shadps4 PRIVATE uuid)
-
-    # The VR build's own Linux code; the shared files reach it through small __linux__ hooks.
-    target_sources(shadps4 PRIVATE
-        src/platform/linux/card_memory.h
-        src/platform/linux/core_layout.h
-        src/platform/linux/free_regions.h
-        src/platform/linux/sense_gamepads.h
-        src/platform/linux/shader_cache_lock.h
-        src/platform/linux/speculative_read.h
-        src/platform/linux/thread.h
-        src/platform/linux/vulkan_surface.h)
 endif()
 
 if (APPLE)

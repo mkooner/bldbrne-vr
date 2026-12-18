@@ -1,95 +1,92 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
-// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
-// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
-// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
-// and meet the conditions of the licence you choose.
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR
+// (https://github.com/bldbrne-vr/bldbrne-vr). Licensed, at your option, under the GNU Affero
+// General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt) or under the General
+// Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep
+// every copyright notice, credit Bldbrne-VR, and meet the conditions of the licence you choose.
 
 #pragma once
 
-// The native turn warp (vr.ini native_turn_warp, with late_warp_motion): native stereo's eyes seen
-// again at every XR frame with the world turned by the game camera's motion since the frame was
-// drawn (smooth stick turns), the hunter's body (his body capsules, as the late warp's) left where
-// it was drawn. Before it, NativeTurnFollow (openxr_presenter.cpp) moved the submitted eye poses,
-// so the runtime turned the whole picture, the arms and the weapon with the world (the R-stick
-// ghosting the owner reported, 2026-12-15).
-//
-// The capture (this file): a ring of Slots slots, each one native frame's
-//   - 1/z of both eyes (R32F, the render's size, layer = eye; 0 = sky), from the scene depth at the
-//     composite (Rasterizer, the draw stream: CaptureDepth);
-//   - both eye images (8-bit UNORM copies of their bytes, the eye images' size), from the pair's
-//     copy to the headset (Presenter, CopyStereoFrame: CaptureColour), the same frame by its camera
-//     record.
-// The OpenXR frame thread reads a published slot (Get) through VrLateWarp::RenderNative, after the
-// frame's GPU work (the pair's timeline tick); a slot it shows or has queued is busy (SetBusy) and
-// never written. Captures whose record does not match are dropped (logged): that frame keeps
-// NativeTurnFollow.
-
+// Each published capture holds one ring slot until the last queued or displayed pair
+// releases it. Depth and colour are recorded on the draw scheduler. The XR consumer
+// submits its reads to the same graphics queue before releasing its reference.
 #include <array>
 #include <atomic>
+#include <memory>
+#include "common/polyfill_thread.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vr_held_bounds.h"
 
 namespace Vulkan {
 class Instance;
+class Scheduler;
 class RecorderProxy;
 } // namespace Vulkan
 
 namespace Vulkan::VrNativeTurn {
 
 constexpr u32 Slots = 4;
-constexpr u32 MaxHeld = 4; // held models' boxes a frame
+HeldModels& Models();
 
-// A model the hunter holds (VrCapeSkip: a tilted piece of his at a hand's weapon point), as a box
-// in the game world (game units): its mesh's bounds placed by its object transform. `axes`: the
-// box's three half-extent vectors (columns, world axes), `center` its centre.
-struct HeldBox {
-    u64 record{0};
-    u32 hand{0}; // 0 left, 1 right
-    std::array<float, 3> center{};
-    std::array<float, 9> axes{};
+// Built privately on a worker. Only Start publishes the capture state to draws.
+struct DepthPipeline {
+    vk::UniqueDescriptorSetLayout set_layout;
+    vk::UniquePipelineLayout layout;
+    vk::UniquePipeline pipeline;
 };
-// The draw stream's producer: a held model of the frame drawn with camera record `record`.
-void AddHeldBox(const HeldBox& box);
-
-// vr.ini native_turn_warp (VR_NATIVE_WARP=0/1 overrides); any thread.
-[[nodiscard]] bool Enabled();
+DepthPipeline PrepareDepth(vk::Device device, std::stop_token stop);
+bool Start(const Instance& instance, DepthPipeline depth);
+// In smooth mode keep the pipelines warm for live on/off comparisons.
+// Snap suspends the entire feature, including optional mutable eye upgrades.
+bool Ready();
+bool Enabled();
+bool Turning(u64 record);
+// XR requests retirement only after its last GPU read. The draw owner
+// hands off resources at the next ordered flip and acknowledges on its GPU tick.
+void Suspend();
+void RequestRetirement();
+bool RetirementPending();
+bool CanStart();
+void RetireCaptures(Scheduler& scheduler);
+void Stop();
+void Shutdown(Scheduler& scheduler);
 
 struct SlotView {
-    bool valid{false};
+    u64 epoch{}; // a queued pair may outlive a snap/smooth round trip
+    u64 generation{};
     u64 record{0};
-    vk::Extent2D world{};                    // the render's size (inv_z)
-    vk::ImageView inv_z{};                   // 2D array, 2 layers, eGeneral
-    std::array<vk::ImageView, 2> colour{};   // eShaderReadOnlyOptimal
-    std::array<vk::Extent2D, 2> eye_size{};  // the eye images' size
-    std::array<vk::Rect2D, 2> crops{};       // each eye image's part of the render ...
-    vk::Extent2D render{};                   // ... of this size (the depth's is `world`)
-    std::array<HeldBox, MaxHeld> held{};     // the frame's held models (AddHeldBox)
+    vk::ImageView inv_z{};                  // 2D array, 2 layers, eGeneral
+    std::array<vk::ImageView, 2> colour{};  // eShaderReadOnlyOptimal
+    std::array<vk::Image, 2> borrowed{};    // restore eTransferSrcOptimal after every warp
+    std::array<vk::Extent2D, 2> eye_size{}; // the eye images' size
+    std::array<vk::Rect2D, 2> crops{};      // each eye in the captured depth image
+    std::array<HeldBox, MaxHeld> held{};    // the frame's held models (HeldModels)
     u32 held_count{0};
 };
+
+bool Current(const SlotView& slot);
 
 // The draw stream, at the composite, outside a render pass: both eyes' scene depth (`depth`: an
 // R32F 2D-array view of the depth aspect, 2 layers, `layout`), `world` texels from its top-left,
 // as 1/z into a free slot for the frame drawn with camera record `record`. `inv_near`, `inv_range`
 // (1/near - 1/far), `depth_min`, `inv_span`: the projection's and the scene pass's depth range.
-// False: nothing recorded (no free slot, no pipeline).
-bool CaptureDepth(const Instance& instance, vk::CommandBuffer cmd, vk::ImageView depth,
-                  vk::ImageLayout layout, vk::Extent2D world, float inv_near, float inv_range,
-                  float depth_min, float inv_span, u64 record);
+// The generation for this frame. Zero means no capture was recorded.
+u64 CaptureDepth(Scheduler& scheduler, const RecorderProxy& cmd, vk::ImageView depth,
+                 vk::ImageLayout layout, vk::Extent2D world, float inv_near, float inv_range,
+                 float depth_min, float inv_span, u64 record, u32 drop);
 
-// The presenter's copy of a native pair (its command buffer, after the depth's draw stream):
-// `images` (eTransferSrcOptimal, an 8-bit RGBA/BGRA format) copied into the slot CaptureDepth
-// filled for `record`; `crops`: their parts of the `render`-sized scene (the upscaler's output
-// with DLSS / FSR: the depth, at the input size, is read scaled). Its index, or -1 (no depth for this frame: logged when the record differs).
-s32 CaptureColour(const Instance& instance, vk::CommandBuffer cmd,
-                  const std::array<vk::Image, 2>& images, const std::array<vk::Extent2D, 2>& sizes,
-                  const std::array<vk::Rect2D, 2>& crops, vk::Extent2D render, u64 record);
-
-// The frame thread: a published slot (invalid for -1 or a slot written again since).
-[[nodiscard]] SlotView Get(s32 slot);
-
-// The presenter (xr_mutex): the slots it shows or has queued.
-void SetBusy(u32 mask);
+// Attach a native pair to the matching depth generation. With two UNORM views
+// the presenter leases its images (eTransferSrcOptimal) until the last reader
+// releases the slot. Otherwise copy both eyes into slot-owned storage.
+std::shared_ptr<const SlotView> CaptureColour(Scheduler& scheduler, vk::CommandBuffer cmd,
+                                              const std::array<vk::Image, 2>& images,
+                                              const std::array<vk::ImageView, 2>& views,
+                                              const std::array<vk::Extent2D, 2>& sizes,
+                                              const std::array<vk::Rect2D, 2>& crops,
+                                              vk::Extent2D render, u64 record, u64 generation);
+void SetSpareBytes(u64 size);
+u64 CaptureBytes();
 
 } // namespace Vulkan::VrNativeTurn

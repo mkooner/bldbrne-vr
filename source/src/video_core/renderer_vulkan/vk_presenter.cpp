@@ -19,6 +19,7 @@
 #include "core/libraries/system/systemservice.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/desktop_mirror.h"
+#include "core/vr/eye_cant.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/graphics_status.h"
 #include "core/vr/live_tune.h"
@@ -29,6 +30,7 @@
 #include "core/vr/body_channel.h"
 #include "core/vr/vr_page_runtime.h"
 #include "core/vr/vr_session.h"
+#include "core/vr/coop_down.h"
 #include "imgui/friends_layer.h"
 #include "imgui/invitation_prompt_layer.h"
 #include "imgui/notifications_layer.h"
@@ -40,6 +42,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vr_native_turn.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
+#include "video_core/renderer_vulkan/vk_flat_lamp.h"
 #include "video_core/renderer_vulkan/vk_gpu_frame_timer.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -603,6 +606,7 @@ Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
+    VrNativeTurn::Shutdown(draw_scheduler); // stopped XR reader and drained capture writers
     native_fsr1_probe.reset(); // destroy imported views before their Frame images
     rasterizer->SetVrStereoWarp(nullptr);
     rasterizer->SetVrUiLayer(nullptr);
@@ -768,9 +772,27 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 #include "video_core/native_stereo/native_present.inl"
 
+void Presenter::RetireNativeTurn() {
+    if (VrNativeTurn::RetirementPending()) {
+        // XR has finished its last read. The ordinary stereo pair stays in
+        // service. Raw views may still be in recorded canted-eye copies.
+        for (auto& output : present_frames) {
+            output.native_turn_lease.reset();
+            if (output.native_turn_views[0] || output.native_turn_views[1])
+                draw_scheduler.DeferOperation([views = std::move(output.native_turn_views)] {});
+        }
+        if (!turn_spares.empty())
+            draw_scheduler.DeferOperation([spares = std::move(turn_spares)] {});
+        turn_upgrade_cooldown = 0;
+        VrNativeTurn::RetireCaptures(draw_scheduler);
+    }
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address, const VR::FrameTag& vr_tag) {
     rasterizer->DrainDrawPipe();
+    RetireNativeTurn();
+    rasterizer->FlatUiNewFrame(); // (the flat lamp page: the frame's UI phase is over)
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
@@ -1098,6 +1120,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     rasterizer->DrainDrawPipe();
+    if (!present_thread)
+        RetireNativeTurn();
+    rasterizer->FlatUiNewFrame(); // (the flat lamp page: the frame's UI phase is over)
     // Request a free presentation frame (the present thread's own; the GPU thread's reserved one).
     Frame* frame = present_thread ? GetRenderFrame() : TakeRenderFrame();
     frame->vr_stereo = false;
@@ -1399,6 +1424,48 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
                 ImGui::SetCursorPos(ImGui::GetCursorStartPos() + offset);
                 ImGui::Image(game_texture, size);
+                // Co-op on the flat screen (coop_down.h): the VR notice card's lines on a soft dark
+                // band over the picture: the title, the countdown's seconds large, the hint under.
+                if (!VR::IsEnabled() && VR::CoopDown::Active()) {
+                    const auto kind = VR::CoopDown::Current();
+                    const std::string text = VR::CoopDown::Text(VR::CoopDown::Now(), kind);
+                    if (!text.empty()) {
+                        const std::string title = VR::CoopDown::Title(kind, text);
+                        const std::string big = VR::CoopDown::Big(kind, text);
+                        const std::string help = VR::CoopDown::Help(kind);
+                        const ImVec2 origin = ImGui::GetItemRectMin();
+                        const float unit = std::max(18.0f, size.y * 0.028f);
+                        const float title_px = unit * 1.5f, big_px = unit * 3.0f, help_px = unit;
+                        const float band_h = (big.empty() ? 0.0f : big_px) + title_px + help_px + unit * 2.2f;
+                        const float band_y = origin.y + 0.26f * size.y;
+                        auto* draw = ImGui::GetForegroundDrawList();
+                        const float cx = origin.x + 0.5f * size.x, half = 0.30f * size.x;
+                        const ImU32 dark = IM_COL32(0, 0, 0, 190), clear = IM_COL32(0, 0, 0, 0);
+                        draw->AddRectFilledMultiColor({cx - half - unit * 4, band_y}, {cx - half, band_y + band_h},
+                                                      clear, dark, dark, clear);
+                        draw->AddRectFilled({cx - half, band_y}, {cx + half, band_y + band_h}, dark);
+                        draw->AddRectFilledMultiColor({cx + half, band_y}, {cx + half + unit * 4, band_y + band_h},
+                                                      dark, clear, clear, dark);
+                        const ImU32 rule = IM_COL32(160, 130, 75, 150);
+                        draw->AddLine({cx - half, band_y}, {cx + half, band_y}, rule, 1.0f);
+                        draw->AddLine({cx - half, band_y + band_h}, {cx + half, band_y + band_h}, rule, 1.0f);
+                        const float scale = 1.0f / ImGui::GetFontSize();
+                        float y = band_y + unit * 0.8f;
+                        const auto line = [&](const std::string& s, float px, ImU32 ink) {
+                            const float w = ImGui::CalcTextSize(s.c_str()).x * px * scale;
+                            draw->AddText(nullptr, px, {cx - 0.5f * w, y}, ink, s.c_str());
+                            y += px + unit * 0.3f;
+                        };
+                        line(title, title_px, IM_COL32(189, 214, 214, 255));
+                        if (!big.empty())
+                            line(big, big_px, IM_COL32(196, 160, 92, 255));
+                        line(help, help_px, IM_COL32(186, 182, 150, 255));
+                    }
+                }
+                // The lamp page on the flat screen (vk_flat_lamp.h): over the picture.
+                if (!VR::IsEnabled()) {
+                    FlatLamp::Frame(ImGui::GetItemRectMin(), size, ImGui::GetIO().DeltaTime);
+                }
                 if (VR::LagTestEnabled() && frame->vr_tag.valid) {
                     const auto id = frame->vr_tag.record.id;
                     const std::string text =
@@ -1440,13 +1507,6 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 eyes.crop[i] = {frame->vr_eye_fov[i], frame->vr_eye_rect[i]};
             }
             eyes.eye_offset_m = frame->vr_eye_offset_m;
-            // The native turn warp (vr_native_turn.h): the eyes kept with their depth.
-            if (eyes.native && VrNativeTurn::Enabled()) {
-                eyes.native_turn_slot = VrNativeTurn::CaptureColour(
-                    instance, cmdbuf, eyes.image, eyes.extent,
-                    {frame->vr_eye_rect[0], frame->vr_eye_rect[1]}, {frame->width, frame->height},
-                    frame->vr_tag.record.id);
-            }
             if (openxr_presenter->CopyStereoFrame(
                     cmdbuf, eyes, frame->vr_scene_image ? frame->vr_scene_image : frame->image,
                     {frame->width, frame->height}, frame->vr_tag, *scheduler.GetMasterSemaphore())) {

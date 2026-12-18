@@ -363,6 +363,47 @@ std::wstring ArgumentPath(const fs::path &path) {
                              ": its name has characters Windows passes on as '?'. Move it to a "
                              "folder whose name uses plain English letters.");
 }
+void CheckGameLibrary(const fs::path &game_root) {
+    // Match /app0's loose-file order. Managed mods are confined to dvdroot_ps4.
+    // Only the runtime can inspect .zar layers, so defer at the first such layer.
+    bool have_update = false;
+    for (std::wstring_view suffix : {L"-mods", L"-UPDATE", L"-patch", L""}) {
+        if (have_update && suffix == L"-patch")
+            continue;
+        auto layer = game_root;
+        layer += suffix;
+        if (!fs::is_directory(layer)) {
+            layer += L".zar";
+            if (fs::is_regular_file(layer))
+                return;
+            continue;
+        }
+        if (suffix == L"-UPDATE")
+            have_update = true;
+        const auto file = layer / "sce_module" / "libc.prx";
+        std::error_code error;
+        const auto status = fs::status(file, error);
+        if (status.type() == fs::file_type::not_found || fs::is_directory(status))
+            continue;
+        if (error || !fs::is_regular_file(status) || std::ifstream(file, std::ios::binary).peek() == EOF)
+            throw std::runtime_error("Bloodborne cannot read " + PathText(file) +
+                                     ". Check that the file is accessible and isn't empty.");
+        return;
+    }
+    throw std::runtime_error("Bloodborne needs sce_module/libc.prx. Select a complete 1.09 game "
+                             "folder in Setup. For a separate update, put the base and update "
+                             "folders side by side (for example CUSA03173 and CUSA03173-UPDATE) "
+                             "and select the update folder.");
+}
+std::wstring GameArgumentPath(const fs::path &game) {
+    // Shortening the whole path can turn CUSAxxxxx-UPDATE into CUSAxx~1,
+    // hiding the sibling base game from the runtime. Keep ASCII game names intact.
+    const auto folder = game.parent_path();
+    const auto name = folder.filename().native();
+    if (!name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c < 128; }))
+        return (fs::path(ArgumentPath(folder.parent_path())) / name / game.filename()).native();
+    return ArgumentPath(game);
+}
 fs::path ExecutableDirectory() {
     std::wstring path(32768, L'\0');
     const auto size = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -975,6 +1016,60 @@ bool ShaderCacheReady(const Paths &paths) {
             return true;
     return false;
 }
+// A game's folder of compiled shaders: named by its title ID (CUSA03173), or holding the cache's
+// own profile.bin. The cache folder's other tenants (red-zone, zar_meta, vr-dlss) are not shaders
+// and stay.
+static std::vector<fs::path> ShaderCacheFolders(const Paths &paths) {
+    std::vector<fs::path> out;
+    std::error_code error;
+    for (const auto &entry : fs::directory_iterator(paths.User() / "cache", error)) {
+        if (!entry.is_directory(error))
+            continue;
+        const auto name = entry.path().filename().string();
+        const bool title = name.size() == 9 &&
+            std::all_of(name.begin(), name.begin() + 4,
+                        [](unsigned char c) { return c >= 'A' && c <= 'Z'; }) &&
+            std::all_of(name.begin() + 4, name.end(),
+                        [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (title || IsFile(entry.path() / "profile.bin"))
+            out.push_back(entry.path());
+    }
+    return out;
+}
+uint64_t ShaderCacheBytes(const Paths &paths) {
+    uint64_t bytes = 0;
+    for (const auto &folder : ShaderCacheFolders(paths)) {
+        std::error_code error;
+        for (fs::recursive_directory_iterator at(folder, error), end; !error && at != end;
+             at.increment(error)) {
+            std::error_code size_error;
+            const auto size = at->is_regular_file(size_error) ? at->file_size(size_error) : 0;
+            if (!size_error)
+                bytes += size;
+        }
+    }
+    return bytes;
+}
+uint64_t ClearShaderCache(const Paths &paths) {
+    const auto folders = ShaderCacheFolders(paths);
+    std::error_code error;
+    // A running game keeps its folder's lock file open without sharing (common/shader_cache_lock.h).
+    // Every lock file goes first: if one is held, nothing else has been removed yet.
+    for (const auto &folder : folders) {
+        const auto lock = folder / ".bbvr-cache.lock";
+        if (fs::exists(lock, error) && !fs::remove(lock, error))
+            throw std::runtime_error(
+                "The game is using its shader cache. Close the game, then try again.");
+    }
+    const uint64_t bytes = ShaderCacheBytes(paths);
+    for (const auto &folder : folders) {
+        fs::remove_all(folder, error);
+        if (error)
+            throw std::runtime_error("Could not remove the shader cache in " + folder.string() +
+                                     ": " + error.message());
+    }
+    return bytes;
+}
 std::string OpenXrRuntime() {
     wchar_t value[4096]{};
     DWORD size = sizeof(value);
@@ -1383,6 +1478,9 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     const auto home = NormalizeSaveHome(Path(profile.saves));
     const auto patch = PatchFile(runtime);
     const auto version = CheckGameBuild(game);
+    const auto game_argument = GameArgumentPath(game);
+    // The runtime finds its sibling folders from the argument it actually receives.
+    CheckGameLibrary(Mods::GameRoot(game_argument));
     auto launch_patch = PatchForVersion(Read(patch), version);
     launch_patch = PatchIntelSfx(launch_patch, game, profile.intel_sfx_workaround);
     // Free camera brings its own non-aggro while it is on (bloodborne_camera.cpp): the patch is
@@ -1392,7 +1490,6 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     // or retargets it to vr.ini flat_res, src/common/memory_patcher.cpp ApplyFlatResolution.)
     if(profile.refresh_hz!=90)launch_patch=PatchFrameRate(launch_patch,profile.refresh_hz);
     const auto runtime_argument = ArgumentPath(runtime);
-    const auto game_argument = ArgumentPath(game);
     // DLC is optional: found or not, a folder that holds none or a check that fails, the game
     // launches. Only a usable folder is written; otherwise config.json's add-on folder is left.
     DlcStatus dlc;

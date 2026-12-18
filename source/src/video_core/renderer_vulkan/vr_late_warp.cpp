@@ -25,19 +25,23 @@
 #include <openxr/openxr_platform.h>
 
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "common/assert.h"
+#include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/vr_dibr_warp_comp.h"
 #include "video_core/host_shaders/vr_eye_taa_comp.h"
 #include "video_core/host_shaders/vr_late_classify_comp.h"
 #include "video_core/host_shaders/vr_late_reproject_comp.h"
 #include "video_core/host_shaders/vr_native_body_comp.h"
-#include "video_core/host_shaders/vr_native_turn_comp.h"
+#include "video_core/host_shaders/vr_native_turn_frag.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vr_eye_taa_math.h"
+#include "video_core/renderer_vulkan/vr_native_turn_math.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_submit_lock_trace.h"
 #include "video_core/renderer_vulkan/vr_device_lost.h"
+#include "video_core/renderer_vulkan/vr_xr_size.h"
 
 namespace Vulkan {
 
@@ -141,7 +145,8 @@ void VrLateWarp::Disable(std::string_view reason) {
     failed = true;
 }
 
-bool VrLateWarp::Init(const DeviceContext& device, XrSession xr_session, s64 format) {
+bool VrLateWarp::Init(const DeviceContext& device, XrSession xr_session, s64 format, bool native_only,
+                      std::stop_token stop) {
     Shutdown();
     dev = device;
     session = xr_session;
@@ -157,14 +162,18 @@ bool VrLateWarp::Init(const DeviceContext& device, XrSession xr_session, s64 for
         session == XR_NULL_HANDLE) {
         return Fail("missing device or session handles");
     }
-    if (!CreatePipelines() || !CreateFrameResources()) {
+    native_only_mode = native_only;
+    if (!(native_only ? CreateNativePipeline(stop) : CreatePipelines()) ||
+        stop.stop_requested() || !CreateFrameResources()) {
         Shutdown();
         failed = true;
         return false;
     }
     // vr.ini eye_upscale / eye_sharpen: without it the eyes go at the render's pixels (logged).
     // With the vignettes' and the riposte burst's variants (vignette_in_warp, riposte_style).
-    upscale.Init(dev.device, dev.allocator, true);
+    if (!native_only) {
+        upscale.Init(dev.device, dev.allocator, true);
+    }
     initialized = true;
     return true;
 }
@@ -347,8 +356,9 @@ bool VrLateWarp::CreateFrameResources() {
         out.mapped = alloc_info.pMappedData;
         return !host || out.mapped != nullptr;
     };
-    if (!make_buffer(uniforms, 2 * uniform_stride, vk::BufferUsageFlagBits::eUniformBuffer, true) ||
-        !make_buffer(dummy, 256, vk::BufferUsageFlagBits::eStorageBuffer, false)) {
+    if (!native_only_mode &&
+        (!make_buffer(uniforms, 2 * uniform_stride, vk::BufferUsageFlagBits::eUniformBuffer, true) ||
+         !make_buffer(dummy, 256, vk::BufferUsageFlagBits::eStorageBuffer, false))) {
         return Fail("buffers");
     }
     const auto families = dev.physical_device.getQueueFamilyProperties();
@@ -371,17 +381,39 @@ bool VrLateWarp::CreateFrameResources() {
 }
 
 bool VrLateWarp::EnsureImage(Image& image, vk::Extent2D extent, vk::Format format,
-                             vk::ImageUsageFlags usage, std::string_view name, vk::Format typed) {
+                             vk::ImageUsageFlags usage, std::string_view name, vk::Format typed,
+                             bool layered) {
     // (Left-handed play, `typed`: only an 8-bit sRGB format over an R8G8B8A8_UNORM view.)
     if (format != vk::Format::eR8G8B8A8Unorm ||
         (typed != vk::Format::eR8G8B8A8Srgb && typed != vk::Format::eB8G8R8A8Srgb)) {
         typed = vk::Format::eUndefined;
     }
-    if (image.image && image.extent == extent && image.format == format && image.typed == typed) {
+    if (image.image && image.extent == extent && image.format == format && image.typed == typed &&
+        bool(image.right_view) == layered) {
         return true;
     }
-    if (!WaitIdle()) return false; // do not recreate resources on a lost device
+    // A native frame always has its regular stereo pair to show while old GPU
+    // work drains. Do not hold the graphics and XR locks waiting for a resize.
+    if (!WaitIdle(native_only_mode))
+        return false;
     DestroyImage(image);
+    // WaitIdle succeeded. An allocation/view failure disables this warp. Release
+    // the incomplete image and the native output now, including the acquired
+    // swapchain. A busy resize returns above and retains all its resources.
+    const auto creation_failed = [&](std::string_view why) {
+        if (native_only_mode) {
+            // The failing image is the fallback output or one of the masks.
+            DestroyImage(eyes);
+            for (auto& mask : mask_a)
+                DestroyImage(mask);
+            for (auto& mask : mask_b)
+                DestroyImage(mask);
+            DestroySwapchain();
+        } else {
+            DestroyImage(image);
+        }
+        return Fail(fmt::format("{}: {}", name, why));
+    };
     // Both formats listed so the driver can keep its compression; static: never dangling.
     static const std::array<VkFormat, 2> rgba_formats{VK_FORMAT_R8G8B8A8_SRGB,
                                                       VK_FORMAT_R8G8B8A8_UNORM};
@@ -408,7 +440,7 @@ bool VrLateWarp::EnsureImage(Image& image, vk::Extent2D extent, vk::Format forma
         .format = static_cast<VkFormat>(is_typed ? typed : format),
         .extent = {extent.width, extent.height, 1},
         .mipLevels = 1,
-        .arrayLayers = 1,
+        .arrayLayers = layered ? 2u : 1u,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = static_cast<VkImageUsageFlags>(usage),
@@ -417,10 +449,10 @@ bool VrLateWarp::EnsureImage(Image& image, vk::Extent2D extent, vk::Format forma
     };
     const VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkImage handle{};
-    if (vmaCreateImage(dev.allocator, &info, &alloc, &handle, &image.allocation, nullptr) !=
-        VK_SUCCESS) {
-        return Fail(fmt::format("{}: allocation failed", name));
-    }
+    VmaAllocation allocation{};
+    if (vmaCreateImage(dev.allocator, &info, &alloc, &handle, &allocation, nullptr) != VK_SUCCESS)
+        return creation_failed("allocation failed");
+    image.allocation = allocation;
     image.image = vk::Image{handle};
     VmaAllocationInfo alloc_info{};
     vmaGetAllocationInfo(dev.allocator, image.allocation, &alloc_info);
@@ -432,9 +464,22 @@ bool VrLateWarp::EnsureImage(Image& image, vk::Extent2D extent, vk::Format forma
         .subresourceRange = ColorRange,
     });
     if (view_result != vk::Result::eSuccess) {
-        return Fail(fmt::format("{}: view failed", name));
+        return creation_failed("view failed");
     }
     image.view = view;
+    if (layered) {
+        auto layer = ColorRange;
+        layer.baseArrayLayer = 1;
+        auto [result, right] = dev.device.createImageView({
+            .image = image.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = layer,
+        });
+        if (result != vk::Result::eSuccess)
+            return creation_failed("right eye view failed");
+        image.right_view = right;
+    }
     image.extent = extent;
     image.format = format;
     image.typed = typed;
@@ -445,6 +490,8 @@ bool VrLateWarp::EnsureImage(Image& image, vk::Extent2D extent, vk::Format forma
 }
 
 void VrLateWarp::DestroyImage(Image& image) {
+    if (image.right_view)
+        dev.device.destroyImageView(image.right_view);
     if (image.view) {
         dev.device.destroyImageView(image.view);
     }
@@ -457,15 +504,26 @@ void VrLateWarp::DestroyImage(Image& image) {
     image = {};
 }
 
-// Queue lock held. A swapchain of at least `extent` (both eyes side by side).
-bool VrLateWarp::EnsureSwapchain(vk::Extent2D extent) {
-    if (swapchain != XR_NULL_HANDLE && swapchain_extent.width >= extent.width &&
-        swapchain_extent.height >= extent.height) {
+// Queue lock held. Round allocations up only within the reported system limits.
+bool VrLateWarp::EnsureSwapchain(vk::Extent2D extent, bool layered) {
+    if (swapchain != XR_NULL_HANDLE && layered_turn == layered &&
+        swapchain_extent.width >= extent.width && swapchain_extent.height >= extent.height)
         return true;
-    }
+    const auto size = VrXrSize::DibrAlloc({extent.width, extent.height},
+                                          {swapchain_limit.width, swapchain_limit.height});
+    const vk::Extent2D alloc{size.width, size.height};
+    if (native_only_mode &&
+        (size.width > swapchain_limit.width || size.height > swapchain_limit.height ||
+         (layered && !array_retry.Allowed(size, frame)) || !WaitIdle(true)))
+        return false;
     DestroySwapchain();
     if (failed) return false;
-    const vk::Extent2D alloc{(extent.width + 63) & ~63u, (extent.height + 63) & ~63u};
+    // The old fallback cannot be used with the replacement layout/extent. It
+    // can otherwise keep the new XR images outside the budget on every retry.
+    // Native slot fences have retired above. DIBR owns a different use of eyes.
+    if (native_only_mode && eyes.image &&
+        (eyes.extent != extent || bool(eyes.right_view) != layered))
+        DestroyImage(eyes);
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     info.format = xr_format;
@@ -473,30 +531,91 @@ bool VrLateWarp::EnsureSwapchain(vk::Extent2D extent) {
     info.width = alloc.width;
     info.height = alloc.height;
     info.faceCount = 1;
-    info.arraySize = 1;
+    info.arraySize = layered ? 2u : 1u;
     info.mipCount = 1;
-    if (const XrResult r = xrCreateSwapchain(session, &info, &swapchain); XR_FAILED(r)) {
+    // Keep the runtime's sRGB image format. A UNORM view lets the fragment
+    // shader write the same bytes as the compute pass, with no sRGB encoding.
+    bool direct = native_only_mode;
+    if (direct)
+        info.usageFlags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+    XrResult result = xrCreateSwapchain(session, &info, &swapchain);
+    if (direct && XR_FAILED(result) && result != XR_ERROR_SESSION_LOST &&
+        result != XR_ERROR_INSTANCE_LOST) {
+        LOG_WARNING(Render_Vulkan,
+                    "VR native turn: mutable swapchain refused ({}), retrying with copy",
+                    static_cast<s32>(result));
+        direct = false;
         swapchain = XR_NULL_HANDLE;
-        return Fail(fmt::format("xrCreateSwapchain {}x{} failed ({})", alloc.width, alloc.height,
-                                static_cast<s32>(r)));
+        info.usageFlags &= ~XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+        result = xrCreateSwapchain(session, &info, &swapchain);
     }
+    if (XR_FAILED(result)) {
+        swapchain = XR_NULL_HANDLE;
+        if (layered && result != XR_ERROR_SESSION_LOST && result != XR_ERROR_INSTANCE_LOST) {
+            const u32 delay = array_retry.Rejected(size, frame);
+            LOG_WARNING(Render_Vulkan,
+                        "Native turn: XR refused array {}x{} ({}), keeping original eyes for "
+                        "this size, retry in {} XR frames",
+                        alloc.width, alloc.height, static_cast<s32>(result), delay);
+            return false;
+        }
+        return Fail(fmt::format("xrCreateSwapchain {}x{} failed ({})", alloc.width, alloc.height,
+                                static_cast<s32>(result)));
+    }
+    if (layered)
+        array_retry.Accepted(size);
     u32 count = 0;
     if (XR_FAILED(xrEnumerateSwapchainImages(swapchain, 0, &count, nullptr)) || count == 0) {
+        DestroySwapchain();
         return Fail("xrEnumerateSwapchainImages failed");
     }
     std::vector<XrSwapchainImageVulkanKHR> images(count,
                                                   {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, {}});
     if (XR_FAILED(xrEnumerateSwapchainImages(
             swapchain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())))) {
+        DestroySwapchain();
         return Fail("xrEnumerateSwapchainImages failed");
     }
     for (const auto& image : images) {
         swapchain_images.push_back(vk::Image{image.image});
     }
+    layered_turn = layered;
+    if (direct) {
+        // Index by XR image, then by array layer. Never mix partially-created
+        // direct views with the fallback across the two eyes.
+        for (u32 i = 0; i < count * info.arraySize; ++i) {
+            auto layer = ColorRange;
+            layer.baseArrayLayer = i % info.arraySize;
+            auto [status, view] = dev.device.createImageViewUnique({
+                .image = swapchain_images[i / info.arraySize],
+                .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .subresourceRange = layer,
+            });
+            if (status != vk::Result::eSuccess) {
+                direct_turn_views.clear();
+                LOG_WARNING(Render_Vulkan, "VR native turn: XR colour view failed ({}), using copy",
+                            vk::to_string(status));
+                break;
+            }
+            direct_turn_views.push_back(std::move(view));
+        }
+    }
+    if (native_only_mode) {
+        if (!direct_turn_views.empty())
+            DestroyImage(eyes); // A previous swapchain could have needed the fallback.
+        LOG_INFO(Render_Vulkan, "VR native turn: output via {}",
+                 direct_turn_views.empty() ? "intermediate and copy" : "direct XR render");
+    }
     swapchain_extent = alloc;
-    LOG_INFO(Render_Vulkan, "VR late warp: swapchain {}x{} ({} images, both eyes {}x{})",
-             alloc.width, alloc.height, count, extent.width, extent.height);
-    return AcquireImage();
+    LOG_INFO(Render_Vulkan, "VR late warp: swapchain {}x{} ({} images, {} layer(s), {:.1f} MiB nominal)",
+             alloc.width, alloc.height, count, info.arraySize,
+             double(alloc.width) * alloc.height * count * info.arraySize * 4 / 1048576.0);
+    if (!AcquireImage()) {
+        DestroySwapchain();
+        return false;
+    }
+    return true;
 }
 
 void VrLateWarp::DestroySwapchain() {
@@ -504,6 +623,7 @@ void VrLateWarp::DestroySwapchain() {
         return;
     }
     WaitIdle();
+    direct_turn_views.clear();
     xrDestroySwapchain(swapchain);
     swapchain = XR_NULL_HANDLE;
     swapchain_images.clear();
@@ -533,7 +653,7 @@ bool VrLateWarp::AcquireImage() {
     return true;
 }
 
-bool VrLateWarp::WaitIdle() {
+bool VrLateWarp::WaitIdle(bool poll) {
     std::vector<vk::Fence> busy;
     for (const Slot& s : slots) {
         if (s.fence && s.pending) busy.push_back(s.fence);
@@ -546,7 +666,11 @@ bool VrLateWarp::WaitIdle() {
     bool warned = false;
     vk::Result result;
     do {
-        result = dev.device.waitForFences(busy, VK_TRUE, ShutdownTimeoutNs);
+        result = dev.device.waitForFences(busy, VK_TRUE, poll ? 0 : ShutdownTimeoutNs);
+        if (poll && result == vk::Result::eTimeout) {
+            ++stats.gpu_late;
+            return false;
+        }
         if (result == vk::Result::eTimeout && !warned) {
             LOG_WARNING(Render_Vulkan, "VR late warp: still waiting for GPU work; retaining resources");
             warned = true;
@@ -579,14 +703,23 @@ bool VrLateWarp::WaitIdle() {
     return !failed;
 }
 
+bool VrLateWarp::PollNativeIdle() {
+    // WaitIdle also returns false after device loss or a failed release. Only
+    // outstanding submissions prevent destruction in those cases.
+    return WaitIdle(true) || std::ranges::none_of(slots, [](const Slot& s) { return s.pending; });
+}
+
 void VrLateWarp::Shutdown() {
     if (dev.device) {
         WaitIdle();
+        decltype(direct_turn_views){}.swap(direct_turn_views);
         DestroyImage(q_map);
         DestroyImage(v_disp);
         DestroyImage(v_tiles);
         DestroyImage(eyes);
         DestroyImage(eyes_cant);
+        for (auto& image : mask_a) DestroyImage(image);
+        for (auto& image : mask_b) DestroyImage(image);
         DestroyImage(eye_src[0]);
         DestroyImage(eye_src[1]);
         for (auto& pair : taa_hist) {
@@ -606,8 +739,8 @@ void VrLateWarp::Shutdown() {
         }
         cant.Shutdown();
         for (vk::Pipeline p : {reproject_pipeline, warp_pipeline, warp_pipeline_once,
-                               classify_pipeline, taa_pipeline, native_pipeline,
-                               body_pipeline}) {
+                               classify_pipeline, taa_pipeline, native_pipeline, native_canted_pipeline,
+                               body_pipelines[0], body_pipelines[1]}) {
             if (p) {
                 dev.device.destroyPipeline(p);
             }
@@ -626,6 +759,7 @@ void VrLateWarp::Shutdown() {
                 dev.device.destroyDescriptorSetLayout(l);
             }
         }
+        if (native_sampler) dev.device.destroySampler(native_sampler);
         if (query_pool) {
             dev.device.destroyQueryPool(query_pool);
         }
@@ -642,7 +776,7 @@ void VrLateWarp::Shutdown() {
         xrDestroySwapchain(swapchain);
     }
     swapchain = XR_NULL_HANDLE;
-    swapchain_images.clear();
+    decltype(swapchain_images){}.swap(swapchain_images);
     swapchain_extent = {};
     reproject_pipeline = warp_pipeline = classify_pipeline = taa_pipeline = vk::Pipeline{};
     warp_pipeline_once = vk::Pipeline{};
@@ -655,6 +789,19 @@ void VrLateWarp::Shutdown() {
     classified_id = 0;
     query_pool = vk::QueryPool{};
     command_pool = vk::CommandPool{};
+    native_pipeline = native_canted_pipeline = vk::Pipeline{};
+    body_pipelines = {};
+    native_layout = body_layout = vk::PipelineLayout{};
+    native_set_layout = body_set_layout = vk::DescriptorSetLayout{};
+    native_sampler = vk::Sampler{};
+    masks_general = masks_valid = native_only_mode = layered_turn = false;
+    array_retry = {};
+    mask_source = {};
+    mask_built = {};
+    turn_timings = {};
+    stats = {};
+    stamp_writer = {};
+    queue_hooks = {};
     slots = {};
     slot_index = 0;
     acquired = waited = false;
@@ -668,17 +815,43 @@ void VrLateWarp::ReadTimestamps(u32 slot) {
         return;
     }
     std::array<u64, QueriesPerSlot> t{};
-    if (dev.device.getQueryPoolResults(query_pool, slot * QueriesPerSlot, QueriesPerSlot,
+    const u32 count = native_only_mode ? NativeQueries : QueriesPerSlot;
+    if (dev.device.getQueryPoolResults(query_pool, slot * QueriesPerSlot, count,
                                        sizeof(t), t.data(), sizeof(u64),
                                        vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
         const auto ms = [&](u32 a, u32 b) {
             return static_cast<double>((t[b] - t[a]) & timestamp_mask) * timestamp_period_ns *
                    1e-6;
         };
-        const double total = ms(0, 6);
+        const double total = ms(0, count - 1);
         stats.gpu_ms += total;
         stats.gpu_max_ms = std::max(stats.gpu_max_ms, total);
         ++stats.gpu_samples;
+        if (native_only_mode) {
+            auto& t = turn_timings;
+            if (mask_built[slot]) {
+                ++t.fresh;
+                t.fresh_ms += total;
+                t.worst_fresh = std::max(t.worst_fresh, total);
+                t.classify_ms += ms(0, 1);
+                t.grow_ms += ms(1, 2);
+            } else {
+                ++t.cached;
+                t.cached_ms += total;
+                t.worst_cached = std::max(t.worst_cached, total);
+            }
+            t.rotate_ms += ms(2, 3);
+            t.finish_ms += ms(3, 4);
+            using External = GpuPassProfiler::External;
+            GpuPassProfiler::NoteExternal(External::Classify, ms(0, 2));
+            if (direct_turn_views.empty()) {
+                GpuPassProfiler::NoteExternal(External::Warp, ms(2, 3));
+                GpuPassProfiler::NoteExternal(External::Copy, ms(3, 4));
+            } else {
+                GpuPassProfiler::NoteExternal(External::Warp, ms(2, 4));
+            }
+            return;
+        }
         stats.reproject_ms += ms(1, 2);
         stats.warp_ms += ms(2, 3);
         stats.copy_ms += ms(5, 6);
@@ -733,7 +906,7 @@ void VrLateWarp::FillViews(std::array<XrCompositionLayerProjectionView, 2>& view
         view.fov = shown_fovs[i];
         view.subImage.swapchain = swapchain;
         view.subImage.imageRect = shown_rects[i];
-        view.subImage.imageArrayIndex = 0;
+        view.subImage.imageArrayIndex = layered_turn ? i : 0;
     }
 }
 
@@ -742,6 +915,15 @@ bool VrLateWarp::Reuse(std::array<XrCompositionLayerProjectionView, 2>& views, u
         !shown.CanReuse(frame, current_space, ReuseFrames)) {
         return false;
     }
+    ++stats.reused;
+    FillViews(views);
+    return true;
+}
+
+bool VrLateWarp::RepeatNative(std::array<XrCompositionLayerProjectionView, 2>& views,
+                              u32 current_space, u64 generation) {
+    if (!IsActive() || swapchain == XR_NULL_HANDLE || !shown.SameNative(generation, current_space))
+        return false;
     ++stats.reused;
     FillViews(views);
     return true;
@@ -943,6 +1125,8 @@ bool VrLateWarp::Render(const Source& source,
     // acquired image and signals the timeline the XR queue waits for before the release.
     const QueueSync queue_sync =
         queue_hooks.before_submit ? queue_hooks.before_submit() : QueueSync{};
+    if (queue_hooks.before_submit && !queue_sync.signal)
+        return Fail("cannot order the warp on the separate XR queue");
     std::array<vk::Semaphore, 2> wait_semaphores{};
     std::array<u64, 2> wait_values{};
     std::array<vk::PipelineStageFlags, 2> wait_stages{};
@@ -1006,9 +1190,8 @@ bool VrLateWarp::Render(const Source& source,
         done_value = done_next;
     }
     slot.pending = true;
-    if (queue_hooks.after_submit) {
-        queue_hooks.after_submit(queue_sync); // the runtime's own queue: it waits for this warp
-    }
+    if (queue_hooks.after_submit && !queue_hooks.after_submit(queue_sync))
+        return Fail("cannot order XR image release after the warp");
     // After the submit on the session's queue: the runtime sees the warp complete.
     const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     XrResult released = XR_SUCCESS;
@@ -1798,21 +1981,28 @@ bool VrLateWarp::Record(Slot& slot, u32 index, const Source& source, bool scalin
 
 // ---- The native turn warp (vr_native_turn.h) ----
 namespace {
+constexpr auto TurnStage = vk::ShaderStageFlagBits::eFragment;
+// Match vr_native_body.comp. One tile in each direction must cover the growth radius.
+constexpr u32 NativeMaskTile = 16;
+constexpr float NativeMaskGrowth = 12.0f;
+static_assert(NativeMaskGrowth == 12 && NativeMaskTile == 16);
 struct NativePush {
     float m[3][4];
     float tan[4];
     float crop[4];
     s32 dims[4];
     float body[4];
+    std::array<s32, 4> rect;
 };
-static_assert(sizeof(NativePush) == 112);
+static_assert(sizeof(NativePush) == 128);
 struct NativeBodyPush {
     float tan[4];
     float crop[4];
     s32 dims[4];
     float body[4];
+    std::array<s32, 4> rect;
 };
-static_assert(sizeof(NativeBodyPush) == 64);
+static_assert(sizeof(NativeBodyPush) == 80);
 struct NativeBody {
     float floor_plane[4];
     s32 count[4]; // capsules, boxes
@@ -1823,14 +2013,86 @@ static_assert(sizeof(NativeBody) == 544);
 constexpr vk::DeviceSize NativeBodyStride = 1024; // >= minUniformBufferOffsetAlignment (256 max)
 } // namespace
 
-bool VrLateWarp::CreateNativePipeline() {
-    if (native_pipeline) {
-        return true;
-    }
-    if (native_tried) {
+// Both output paths use a raw UNORM colour attachment. Only its owner differs.
+bool VrLateWarp::CreateTurnGraphicsPipelines(std::stop_token stop) {
+    if (stop.stop_requested())
         return false;
+    const auto vertex_shader =
+        TryCompile(HostShaders::FS_TRI_VERT, vk::ShaderStageFlagBits::eVertex, dev.device);
+    if (!vertex_shader)
+        return false;
+    SCOPE_EXIT { dev.device.destroyShaderModule(vertex_shader); };
+    if (stop.stop_requested())
+        return false;
+    const auto fragment_shader =
+        TryCompile(HostShaders::VR_NATIVE_TURN_FRAG, TurnStage, dev.device);
+    if (!fragment_shader)
+        return false;
+    SCOPE_EXIT { dev.device.destroyShaderModule(fragment_shader); };
+    if (stop.stop_requested())
+        return false;
+    constexpr vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    // Specialize away the second projection on parallel headsets.
+    VkBool32 enable = VK_FALSE;
+    const vk::SpecializationMapEntry entry{0, 0, sizeof(enable)};
+    const vk::SpecializationInfo spec{1, &entry, sizeof(enable), &enable};
+    const std::array stages{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex, .module = vertex_shader, .pName = "main"},
+        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                          .module = fragment_shader,
+                                          .pName = "main",
+                                          .pSpecializationInfo = &spec}};
+    const vk::PipelineVertexInputStateCreateInfo vertex{};
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList};
+    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill,
+                                                          .cullMode = vk::CullModeFlagBits::eNone,
+                                                          .frontFace =
+                                                              vk::FrontFace::eCounterClockwise,
+                                                          .lineWidth = 1};
+    const vk::PipelineMultisampleStateCreateInfo msaa{.rasterizationSamples =
+                                                          vk::SampleCountFlagBits::e1};
+    const vk::PipelineColorBlendAttachmentState attachment{
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+    const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1,
+                                                      .pAttachments = &attachment};
+    const std::array states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{.dynamicStateCount = 2,
+                                                     .pDynamicStates = states.data()};
+    const vk::PipelineRenderingCreateInfo rendering{.colorAttachmentCount = 1,
+                                                    .pColorAttachmentFormats = &format};
+    const vk::GraphicsPipelineCreateInfo info{
+        .pNext = &rendering,
+        .stageCount = 2,
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex,
+        .pInputAssemblyState = &assembly,
+        .pViewportState = &viewport,
+        .pRasterizationState = &raster,
+        .pMultisampleState = &msaa,
+        .pColorBlendState = &blend,
+        .pDynamicState = &dynamic,
+        .layout = native_layout};
+    auto [result, parallel] = dev.device.createGraphicsPipeline({}, info);
+    if (result == vk::Result::eSuccess) {
+        native_pipeline = parallel;
+        if (stop.stop_requested())
+            return false;
+        enable = VK_TRUE;
+        auto [status, canted] = dev.device.createGraphicsPipeline({}, info);
+        if (status == vk::Result::eSuccess) {
+            native_canted_pipeline = canted;
+        } else {
+            LOG_WARNING(Render_Vulkan, "VR native turn: canted pipeline unavailable, using corrected pairs");
+        }
     }
-    native_tried = true;
+    return bool(native_pipeline);
+}
+
+bool VrLateWarp::CreateNativePipeline(std::stop_token stop) {
     auto [sampler_result, sampler] = dev.device.createSampler({
         .magFilter = vk::Filter::eLinear,
         .minFilter = vk::Filter::eLinear,
@@ -1845,12 +2107,10 @@ bool VrLateWarp::CreateNativePipeline() {
         return false;
     }
     native_sampler = sampler;
-    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
-        {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute,
-         &native_sampler},
-        {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
-        {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
-        {3, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
+        {0, vk::DescriptorType::eCombinedImageSampler, 1, TurnStage, &native_sampler},
+        {1, vk::DescriptorType::eSampledImage, 1, TurnStage},
+        {3, vk::DescriptorType::eCombinedImageSampler, 1, TurnStage, &native_sampler},
     }};
     {
         // Host-visible and mapped: written before each record (the slot's fence passed).
@@ -1870,6 +2130,8 @@ bool VrLateWarp::CreateNativePipeline() {
         }
         native_uniforms.buffer = vk::Buffer{handle};
         native_uniforms.mapped = alloc_info.pMappedData;
+        if (!native_uniforms.mapped)
+            return false;
     }
     auto [set_result, set_layout] = dev.device.createDescriptorSetLayout(
         {.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -1879,7 +2141,7 @@ bool VrLateWarp::CreateNativePipeline() {
         return false;
     }
     native_set_layout = set_layout;
-    const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, sizeof(NativePush)};
+    const vk::PushConstantRange push{TurnStage, 0, sizeof(NativePush)};
     auto [layout_result, layout] = dev.device.createPipelineLayout({
         .setLayoutCount = 1,
         .pSetLayouts = &native_set_layout,
@@ -1890,20 +2152,13 @@ bool VrLateWarp::CreateNativePipeline() {
         return false;
     }
     native_layout = layout;
-    const auto module =
-        Compile(HostShaders::VR_NATIVE_TURN_COMP, vk::ShaderStageFlagBits::eCompute, dev.device);
-    if (!module) {
-        LOG_ERROR(Render_Vulkan, "VR native turn: vr_native_turn.comp failed to compile");
+    if (!CreateTurnGraphicsPipelines(stop)) {
+        if (!stop.stop_requested())
+            LOG_WARNING(Render_Vulkan, "VR native turn: graphics pipeline unavailable");
         return false;
     }
-    auto [pipeline_result, pipeline] = dev.device.createComputePipeline(
-        {}, {.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
-             .layout = native_layout});
-    dev.device.destroyShaderModule(module);
-    if (pipeline_result != vk::Result::eSuccess) {
+    if (stop.stop_requested())
         return false;
-    }
-    native_pipeline = pipeline;
     {
         const std::array<vk::DescriptorSetLayoutBinding, 4> body_bindings{{
             {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
@@ -1931,57 +2186,79 @@ bool VrLateWarp::CreateNativePipeline() {
             return false;
         }
         body_layout = bl_layout;
-        const auto body_module =
-            Compile(HostShaders::VR_NATIVE_BODY_COMP, vk::ShaderStageFlagBits::eCompute, dev.device);
+        if (stop.stop_requested())
+            return false;
+        const auto body_module = TryCompile(HostShaders::VR_NATIVE_BODY_COMP,
+                                            vk::ShaderStageFlagBits::eCompute, dev.device);
         if (!body_module) {
             LOG_ERROR(Render_Vulkan, "VR native turn: vr_native_body.comp failed to compile");
             return false;
         }
-        auto [bp_result, bp] = dev.device.createComputePipeline(
-            {}, {.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = body_module,
-                           .pName = "main"},
-                 .layout = body_layout});
-        dev.device.destroyShaderModule(body_module);
-        if (bp_result != vk::Result::eSuccess) {
-            return false;
+        SCOPE_EXIT { dev.device.destroyShaderModule(body_module); };
+        // The two passes share a layout but have very different register and
+        // workgroup memory needs. Specialize once, outside the frame loop.
+        constexpr vk::SpecializationMapEntry entry{0, 0, sizeof(u32)};
+        for (u32 pass = 0; pass < body_pipelines.size(); ++pass) {
+            if (stop.stop_requested())
+                return false;
+            const vk::SpecializationInfo spec{1, &entry, sizeof(pass), &pass};
+            auto [result, pipeline] = dev.device.createComputePipeline(
+                {}, {.stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                               .module = body_module,
+                               .pName = "main",
+                               .pSpecializationInfo = &spec},
+                     .layout = body_layout});
+            if (result != vk::Result::eSuccess) {
+                return false;
+            }
+            body_pipelines[pass] = pipeline;
         }
-        body_pipeline = bp;
     }
-    LOG_INFO(Render_Vulkan, "VR native turn: warp ready");
     return true;
 }
 
 bool VrLateWarp::RenderNative(const NativeSource& source,
                               std::array<XrCompositionLayerProjectionView, 2>& views) {
-    if (!IsActive() || mirror || !CreateNativePipeline() || !source.inv_z || !source.colour[0] ||
-        !source.colour[1]) {
+    if (!IsActive() || mirror || !native_pipeline || !body_pipelines[0] || !body_pipelines[1] ||
+        !source.inv_z || !source.colour[0] || !source.colour[1]) {
         return false;
     }
-    const std::array<vk::Extent2D, 2> out = source.eye_size;
+    // This pipeline is built once. Retrying every turn would keep capturing depth
+    // forever. Only fail if these eyes need it. The corrected stereo pair remains valid.
+    if (source.canted && !native_canted_pipeline)
+        return Fail("canted native turn pipeline unavailable, keeping corrected stereo");
+    const auto& out = source.output_size;
     for (const vk::Extent2D& e : out) {
         if (e.width == 0 || e.height == 0) {
             return false;
         }
     }
-    const vk::Extent2D both{out[0].width + out[1].width, std::max(out[0].height, out[1].height)};
-    if (!EnsureSwapchain(both) ||
-        !EnsureImage(eyes, both, vk::Format::eR8G8B8A8Unorm,
-                     vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
-                     "eyes")) {
+    const auto layout = VrXrSize::NativeTurnLayout(
+        {out[0].width, out[0].height}, {out[1].width, out[1].height},
+        {swapchain_limit.width, swapchain_limit.height});
+    const vk::Extent2D both{layout.extent.width, layout.extent.height};
+    if (!both.width || !EnsureSwapchain(both, layout.layered))
         return false;
-    }
+    if (direct_turn_views.empty() &&
+        !EnsureImage(eyes, both, vk::Format::eR8G8B8A8Unorm,
+                     vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+                     "native turn fallback", vk::Format::eUndefined, layout.layered))
+        return false;
     for (u32 e = 0; e < 2; ++e) {
-        const vk::Image before_a = mask_a[e].image, before_b = mask_b[e].image;
-        if (!EnsureImage(mask_a[e], out[e], vk::Format::eR8Unorm,
+        // Include the complete final block for partial tiles, even at 1x1.
+        const vk::Extent2D packed{4 * DivCeil(source.eye_size[e].width, NativeMaskTile),
+                                  9 * DivCeil(source.eye_size[e].height, NativeMaskTile)};
+        // A Vulkan handle can be recycled immediately after destruction.
+        // Invalidate before resize, even if only one allocation succeeds.
+        if (mask_a[e].extent != packed || mask_b[e].extent != source.eye_size[e])
+            masks_valid = masks_general = false;
+        if (!EnsureImage(mask_a[e], packed, vk::Format::eR8Unorm,
                          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                          "body mask") ||
-            !EnsureImage(mask_b[e], out[e], vk::Format::eR8Unorm,
+            !EnsureImage(mask_b[e], source.eye_size[e], vk::Format::eR8Unorm,
                          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                          "body mask grown")) {
             return false;
-        }
-        if (mask_a[e].image != before_a || mask_b[e].image != before_b) {
-            masks_general = false;
         }
     }
     Slot& slot = slots[slot_index];
@@ -1989,7 +2266,7 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
         const vk::Result status = dev.device.getFenceStatus(slot.fence);
         if (status == vk::Result::eNotReady) {
             ++stats.gpu_late;
-            return Reuse(views, source.space);
+            return false; // retain the current unmodified native pair
         }
         if (status != vk::Result::eSuccess) {
             VrDeviceLost::Note(status, "the native turn warp's fence");
@@ -2008,11 +2285,13 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
     }
     if (!waited) {
         XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wait.timeout = WaitImageTimeoutNs;
+        // BeginFrame already had a chance to wait outside the queue locks.
+        // Poll only, including on first acquisition and after a resize.
+        wait.timeout = 0;
         const XrResult r = xrWaitSwapchainImage(swapchain, &wait);
         if (r == XR_TIMEOUT_EXPIRED) {
             ++stats.wait_timeouts;
-            return Reuse(views, source.space);
+            return false; // retain the current unmodified native pair
         }
         if (XR_FAILED(r)) {
             Disable(fmt::format("xrWaitSwapchainImage failed ({})", static_cast<s32>(r)));
@@ -2026,6 +2305,8 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
     // As Render: the runtime's own queue orders this batch around its swapchain image.
     const QueueSync queue_sync =
         queue_hooks.before_submit ? queue_hooks.before_submit() : QueueSync{};
+    if (queue_hooks.before_submit && !queue_sync.signal)
+        return Fail("cannot order the warp on the separate XR queue");
     std::array<vk::Semaphore, 2> wait_semaphores{};
     std::array<u64, 2> wait_values{};
     std::array<vk::PipelineStageFlags, 2> wait_stages{};
@@ -2033,7 +2314,8 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
     if (source.gpu) {
         wait_semaphores[waits] = source.gpu;
         wait_values[waits] = source.gpu_tick;
-        wait_stages[waits] = vk::PipelineStageFlagBits::eComputeShader;
+        wait_stages[waits] = vk::PipelineStageFlagBits::eComputeShader |
+                             vk::PipelineStageFlagBits::eFragmentShader;
         ++waits;
     }
     if (queue_sync.wait) {
@@ -2073,12 +2355,15 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
         return false;
     }
     slot.pending = true;
+    if (mask_built[slot_index]) {
+        mask_source = source;
+        masks_valid = true;
+    }
     slot_classified[slot_index] = false;
     slot_taa[slot_index] = false;
     slot_upscaled[slot_index] = false;
-    if (queue_hooks.after_submit) {
-        queue_hooks.after_submit(queue_sync);
-    }
+    if (queue_hooks.after_submit && !queue_hooks.after_submit(queue_sync))
+        return Fail("cannot order XR image release after the warp");
     const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     if (const XrResult released = xrReleaseSwapchainImage(swapchain, &release);
         XR_FAILED(released)) {
@@ -2086,15 +2371,16 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
         return false;
     }
     acquired = waited = false;
-    shown = {frame, source.space, true};
+    shown = {frame, source.space, true, source.generation};
     shown_poses = source.eye_poses;
     shown_fovs = source.fovs;
     shown_rects[0] = {{0, 0}, {static_cast<s32>(out[0].width), static_cast<s32>(out[0].height)}};
-    shown_rects[1] = {{static_cast<s32>(out[0].width), 0},
+    shown_rects[1] = {{layered_turn ? 0 : static_cast<s32>(out[0].width), 0},
                       {static_cast<s32>(out[1].width), static_cast<s32>(out[1].height)}};
     slot_index ^= 1;
     ++stats.rendered;
     ++stats.native;
+    stats.canted += source.canted;
     stats.out = out;
     AcquireImage();
     FillViews(views);
@@ -2114,127 +2400,207 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
     }
     const u32 q0 = index * QueriesPerSlot;
     if (query_pool) {
-        cmd.resetQueryPool(query_pool, q0, QueriesPerSlot);
-        for (u32 q = 0; q < 3; ++q) {
-            cmd.writeTimestamp2(S::eTopOfPipe, query_pool, q0 + q);
-        }
+        cmd.resetQueryPool(query_pool, q0, NativeQueries);
+        cmd.writeTimestamp2(S::eTopOfPipe, query_pool, q0);
     }
-    // `eyes` written by the compute pass (its last copy out finished: the slot's fence).
-    const vk::ImageMemoryBarrier2 to_write =
-        Barrier(eyes.image, L::eUndefined, L::eGeneral, S::eNone, A::eNone, S::eComputeShader,
-                A::eShaderStorageWrite);
+    const bool direct = !direct_turn_views.empty();
+    const auto output = swapchain_images[image_index];
+    // The XR acquire orders writes to a direct target. The fallback reuses
+    // one image across slots, so wait for the preceding copy to read it.
+    auto to_write = Barrier(direct ? output : eyes.image, L::eUndefined,
+                                  L::eColorAttachmentOptimal, direct ? S::eNone : S::eCopy,
+                                  A::eNone, S::eColorAttachmentOutput, A::eColorAttachmentWrite);
+    const u32 layers = layered_turn ? 2u : 1u;
+    to_write.subresourceRange.layerCount = layers;
     cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_write});
-    // ---- the body mask (vr_native_body.comp): classified, then grown, per eye ----
-    {
-        // The last warps' reads of the masks (earlier on the queue) before they are written.
+    // Classify, grow and sample exactly the same rectangle for each eye.
+    std::array<std::array<s32, 4>, 2> rects;
+    for (u32 e = 0; e < 2; ++e) {
+        const auto size = source.eye_size[e];
+        rects[e] = source.bounds[e].Pixels(source.tan[e], size.width, size.height);
+    }
+    // One cache for the last submitted pair, shared across both command slots.
+    // Turn angle changes every refresh. Tracking, visibility and grip settings
+    // can change even for a held pair, so compare the actual mask inputs too.
+    const bool cached =
+        masks_valid && source.generation == mask_source.generation &&
+        source.space == mask_source.space && source.inv_z == mask_source.inv_z &&
+        source.eye_size == mask_source.eye_size && source.crops == mask_source.crops &&
+        source.tan == mask_source.tan && source.bounds == mask_source.bounds &&
+        source.box_count == mask_source.box_count &&
+        source.boxes == mask_source.boxes &&
+        std::memcmp(source.body.data(), mask_source.body.data(), sizeof(source.body)) == 0;
+    mask_built[index] = !cached;
+    if (!cached) {
+        // Order the mask rebuild after the previous compute and fragment accesses.
         std::array<vk::ImageMemoryBarrier2, 4> masks_to_write{};
         for (u32 e = 0; e < 2; ++e) {
             for (u32 m = 0; m < 2; ++m) {
-                masks_to_write[e * 2 + m] = Barrier(
-                    m == 0 ? mask_a[e].image : mask_b[e].image,
-                    masks_general ? L::eGeneral : L::eUndefined, L::eGeneral, S::eComputeShader,
-                    A::eNone, S::eComputeShader, A::eShaderStorageWrite | A::eShaderSampledRead);
+                masks_to_write[e * 2 + m] =
+                    Barrier(m == 0 ? mask_a[e].image : mask_b[e].image,
+                            masks_general ? L::eGeneral : L::eUndefined, L::eGeneral,
+                            S::eComputeShader | S::eFragmentShader, A::eShaderStorageWrite,
+                            S::eComputeShader, A::eShaderStorageWrite | A::eShaderSampledRead);
             }
         }
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4,
-                              .pImageMemoryBarriers = masks_to_write.data()});
+        cmd.pipelineBarrier2(
+            {.imageMemoryBarrierCount = 4, .pImageMemoryBarriers = masks_to_write.data()});
         masks_general = true;
-    }
-    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, body_pipeline);
-    for (u32 pass = 0; pass < 2; ++pass) {
-        for (u32 e = 0; e < 2; ++e) {
-            const vk::DeviceSize body_offset = (index * 2 + e) * NativeBodyStride;
-            if (pass == 0) {
-                // This eye's body capsules, in its slot's part of the buffer.
-                NativeBody nb{};
-                const VrLate::BodyShapes& shapes = source.body[e];
-                nb.floor_plane[0] = shapes.floor_n.x;
-                nb.floor_plane[1] = shapes.floor_n.y;
-                nb.floor_plane[2] = shapes.floor_n.z;
-                nb.floor_plane[3] = shapes.floor_d;
-                nb.count[0] = static_cast<s32>(std::min<u32>(shapes.count, 8));
-                for (u32 i = 0; i < static_cast<u32>(nb.count[0]); ++i) {
-                    const VrLate::Capsule& c = shapes.capsules[i];
-                    nb.caps[2 * i][0] = c.a.x;
-                    nb.caps[2 * i][1] = c.a.y;
-                    nb.caps[2 * i][2] = c.a.z;
-                    nb.caps[2 * i][3] = c.radius;
-                    nb.caps[2 * i + 1][0] = c.b.x;
-                    nb.caps[2 * i + 1][1] = c.b.y;
-                    nb.caps[2 * i + 1][2] = c.b.z;
-                    nb.caps[2 * i + 1][3] = c.behind;
-                }
-                nb.count[1] = static_cast<s32>(std::min<u32>(source.box_count[e], 4));
-                for (u32 k = 0; k < static_cast<u32>(nb.count[1]); ++k) {
-                    for (u32 j = 0; j < 16; ++j) {
-                        nb.boxes[k * 4 + j / 4][j % 4] = source.boxes[e][k][j];
+        for (u32 pass = 0; pass < body_pipelines.size(); ++pass) {
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, body_pipelines[pass]);
+            for (u32 e = 0; e < 2; ++e) {
+                const auto& rect = rects[e];
+                if (rect[2] <= rect[0] || rect[3] <= rect[1])
+                    continue;
+                const vk::DeviceSize body_offset = (index * 2 + e) * NativeBodyStride;
+                if (pass == 0) {
+                    // This eye's body capsules, in its slot's part of the buffer.
+                    NativeBody nb{};
+                    const VrLate::BodyShapes& shapes = source.body[e];
+                    nb.floor_plane[0] = shapes.floor_n.x;
+                    nb.floor_plane[1] = shapes.floor_n.y;
+                    nb.floor_plane[2] = shapes.floor_n.z;
+                    nb.floor_plane[3] = shapes.floor_d;
+                    nb.count[0] = static_cast<s32>(std::min<u32>(shapes.count, 8));
+                    for (u32 i = 0; i < static_cast<u32>(nb.count[0]); ++i) {
+                        const VrLate::Capsule& c = shapes.capsules[i];
+                        nb.caps[2 * i][0] = c.a.x;
+                        nb.caps[2 * i][1] = c.a.y;
+                        nb.caps[2 * i][2] = c.a.z;
+                        nb.caps[2 * i][3] = c.radius;
+                        nb.caps[2 * i + 1][0] = c.b.x;
+                        nb.caps[2 * i + 1][1] = c.b.y;
+                        nb.caps[2 * i + 1][2] = c.b.z;
+                        nb.caps[2 * i + 1][3] = c.behind;
+                    }
+                    nb.count[1] = static_cast<s32>(std::min<u32>(source.box_count[e], 4));
+                    for (u32 k = 0; k < static_cast<u32>(nb.count[1]); ++k) {
+                        for (u32 j = 0; j < 16; ++j) {
+                            nb.boxes[k * 4 + j / 4][j % 4] = source.boxes[e][k][j];
+                        }
+                    }
+                    std::memcpy(static_cast<char*>(native_uniforms.mapped) + body_offset, &nb,
+                                sizeof(nb));
+                    if (vmaFlushAllocation(dev.allocator, native_uniforms.allocation, body_offset,
+                                           sizeof(nb)) != VK_SUCCESS) {
+                        Disable("native turn uniform flush");
+                        return false;
                     }
                 }
-                std::memcpy(static_cast<char*>(native_uniforms.mapped) + body_offset, &nb,
-                            sizeof(nb));
+                const vk::DescriptorImageInfo inv_z{vk::Sampler{}, source.inv_z, L::eGeneral};
+                // Classify: mask_b only as the (unread) input binding; grow: a in, b out.
+                const vk::DescriptorImageInfo mask_in{
+                    vk::Sampler{}, pass == 0 ? mask_b[e].view : mask_a[e].view, L::eGeneral};
+                const vk::DescriptorImageInfo mask_out{
+                    vk::Sampler{}, pass == 0 ? mask_a[e].view : mask_b[e].view, L::eGeneral};
+                const vk::DescriptorBufferInfo body_info{native_uniforms.buffer, body_offset,
+                                                         sizeof(NativeBody)};
+                const std::array<vk::WriteDescriptorSet, 4> body_writes{{
+                    {.dstBinding = 0,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eSampledImage,
+                     .pImageInfo = &inv_z},
+                    {.dstBinding = 1,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eSampledImage,
+                     .pImageInfo = &mask_in},
+                    {.dstBinding = 2,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eStorageImage,
+                     .pImageInfo = &mask_out},
+                    {.dstBinding = 3,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eUniformBuffer,
+                     .pBufferInfo = &body_info},
+                }};
+                cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, body_layout, 0,
+                                         body_writes);
+                const vk::Rect2D& crop = source.crops[e];
+                const NativeBodyPush bp{
+                    .tan = {source.tan[e][0], source.tan[e][1], source.tan[e][2], source.tan[e][3]},
+                    .crop = {static_cast<float>(crop.offset.x), static_cast<float>(crop.offset.y),
+                             static_cast<float>(crop.extent.width),
+                             static_cast<float>(crop.extent.height)},
+                    .dims = {static_cast<s32>(source.eye_size[e].width),
+                             static_cast<s32>(source.eye_size[e].height), static_cast<s32>(e), 0},
+                    .body = {source.body[e].reach > 0.0f ? 1.0f / source.body[e].reach : 1e30f,
+                             NativeMaskGrowth, 0.12f, 0.0f},
+                    .rect = rect,
+                };
+                cmd.pushConstants(body_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(bp),
+                                  &bp);
+                cmd.dispatch(DivCeil(rect[2] - rect[0], NativeMaskTile),
+                             DivCeil(rect[3] - rect[1], NativeMaskTile), 1);
             }
-            const vk::DescriptorImageInfo inv_z{vk::Sampler{}, source.inv_z, L::eGeneral};
-            // Classify: mask_b only as the (unread) input binding; grow: a in, b out.
-            const vk::DescriptorImageInfo mask_in{
-                vk::Sampler{}, pass == 0 ? mask_b[e].view : mask_a[e].view, L::eGeneral};
-            const vk::DescriptorImageInfo mask_out{
-                vk::Sampler{}, pass == 0 ? mask_a[e].view : mask_b[e].view, L::eGeneral};
-            const vk::DescriptorBufferInfo body_info{native_uniforms.buffer, body_offset,
-                                                     sizeof(NativeBody)};
-            const std::array<vk::WriteDescriptorSet, 4> body_writes{{
-                {.dstBinding = 0, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inv_z},
-                {.dstBinding = 1, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mask_in},
-                {.dstBinding = 2, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mask_out},
-                {.dstBinding = 3, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &body_info},
-            }};
-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, body_layout, 0,
-                                     body_writes);
-            const vk::Rect2D& crop = source.crops[e];
-            const NativeBodyPush bp{
-                .tan = {source.tan[e][0], source.tan[e][1], source.tan[e][2], source.tan[e][3]},
-                .crop = {static_cast<float>(crop.offset.x), static_cast<float>(crop.offset.y),
-                         static_cast<float>(crop.extent.width),
-                         static_cast<float>(crop.extent.height)},
-                .dims = {static_cast<s32>(source.eye_size[e].width),
-                         static_cast<s32>(source.eye_size[e].height), static_cast<s32>(e),
-                         static_cast<s32>(pass)},
-                .body = {source.body[e].reach > 0.0f ? 1.0f / source.body[e].reach : 1e30f,
-                         12.0f, 0.12f, 0.0f},
-            };
-            cmd.pushConstants(body_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(bp), &bp);
-            cmd.dispatch((source.eye_size[e].width + 7) / 8, (source.eye_size[e].height + 7) / 8,
-                         1);
+            const vk::MemoryBarrier2 mask_written{.srcStageMask = S::eComputeShader,
+                                                  .srcAccessMask = A::eShaderStorageWrite,
+                                                  .dstStageMask = pass == 0 ? S::eComputeShader
+                                                                            : S::eFragmentShader,
+                                                  .dstAccessMask = A::eShaderSampledRead};
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &mask_written});
+            if (query_pool)
+                cmd.writeTimestamp2(S::eComputeShader, query_pool, q0 + 1 + pass);
         }
-        const vk::MemoryBarrier2 mask_written{
-            .srcStageMask = S::eComputeShader,
-            .srcAccessMask = A::eShaderStorageWrite,
-            .dstStageMask = S::eComputeShader,
-            .dstAccessMask = A::eShaderSampledRead};
-        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &mask_written});
+    } else if (query_pool) {
+        cmd.writeTimestamp2(S::eTopOfPipe, query_pool, q0 + 1);
+        cmd.writeTimestamp2(S::eTopOfPipe, query_pool, q0 + 2);
     }
-    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, native_pipeline);
+    // Mirror, draw and warp submissions share the graphics queue. Borrow only
+    // across the rotation draws and restore the layout for every reader.
+    const bool borrowed = bool(source.borrowed[0]);
+    if (borrowed) {
+        std::array<vk::ImageMemoryBarrier2, 2> to_sample{};
+        for (u32 e = 0; e < 2; ++e) {
+            to_sample[e] = Barrier(source.borrowed[e], L::eTransferSrcOptimal,
+                                   L::eShaderReadOnlyOptimal, S::eAllCommands, A::eMemoryWrite,
+                                   S::eFragmentShader, A::eShaderSampledRead);
+        }
+        cmd.pipelineBarrier2(
+            {.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = to_sample.data()});
+    }
+    const auto& out = source.output_size;
+    const vk::Extent2D extent{
+        layered_turn ? std::max(out[0].width, out[1].width) : out[0].width + out[1].width,
+        std::max(out[0].height, out[1].height)};
+    constexpr auto bind = vk::PipelineBindPoint::eGraphics;
     s32 x = 0;
     for (u32 e = 0; e < 2; ++e) {
+        if (e == 0 || layered_turn) {
+            if (e != 0)
+                cmd.endRendering();
+            const vk::RenderingAttachmentInfo attachment{
+                .imageView = direct ? *direct_turn_views[image_index * layers + e]
+                                    : (e == 0 ? eyes.view : eyes.right_view),
+                .imageLayout = L::eColorAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eDontCare,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+            cmd.beginRendering({.renderArea = {{0, 0}, extent},
+                                .layerCount = 1,
+                                .colorAttachmentCount = 1,
+                                .pColorAttachments = &attachment});
+            cmd.bindPipeline(bind, source.canted ? native_canted_pipeline : native_pipeline);
+            x = 0;
+        }
         const vk::DescriptorImageInfo colour{vk::Sampler{}, source.colour[e],
                                              L::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo inv_z{vk::Sampler{}, source.inv_z, L::eGeneral};
-        const vk::DescriptorImageInfo target{vk::Sampler{}, eyes.view, L::eGeneral};
         const vk::DescriptorImageInfo body_mask{vk::Sampler{}, mask_b[e].view, L::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 4> writes{{
-            {.dstBinding = 0, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &colour},
-            {.dstBinding = 1, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inv_z},
-            {.dstBinding = 2, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &target},
-            {.dstBinding = 3, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &body_mask},
+        const std::array<vk::WriteDescriptorSet, 3> writes{{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .pImageInfo = &colour},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &inv_z},
+            {.dstBinding = 3,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .pImageInfo = &body_mask},
         }};
-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, native_layout, 0, writes);
+        cmd.pushDescriptorSetKHR(bind, native_layout, 0, writes);
         NativePush push{};
         for (u32 r = 0; r < 3; ++r) {
             for (u32 c = 0; c < 4; ++c) {
@@ -2255,48 +2621,68 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
         push.dims[3] = static_cast<s32>(e);
         // The capsules' reach: a texel farther than every capsule point is never the body.
         push.body[0] = source.body[e].reach > 0.0f ? 1.0f / source.body[e].reach : 1e30f;
-        push.body[1] = 48.0f; // the search for uncovered world (px)
+        if (source.canted) {
+            // A second homogeneous UV transform fits in the unused fourth
+            // column, the now redundant FOV and two spare floats. Keep the
+            // same 128-byte range and descriptor layout on every device.
+            const auto& uv = source.body_uv[e];
+            std::copy_n(uv.data(), 4, push.tan);
+            for (u32 i = 0; i < 3; ++i)
+                push.m[i][3] = uv[4 + i];
+            push.body[1] = uv[7];
+            push.body[3] = uv[8];
+        }
         // VR_NATIVE_TURN_DEBUG=1 (tests): the texels taken as the body tinted magenta.
-        static const float tint = [] {
-            const char* value = std::getenv("VR_NATIVE_TURN_DEBUG");
-            return value ? static_cast<float>(std::atoi(value)) : 0.0f;
-        }();
-        push.body[2] = tint;
-        cmd.pushConstants(native_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-                          &push);
-        cmd.dispatch((source.eye_size[e].width + 7) / 8, (source.eye_size[e].height + 7) / 8, 1);
-        x += static_cast<s32>(source.eye_size[e].width);
+        push.body[2] = VrNativeTurn::DebugTint();
+        push.rect = rects[e];
+        cmd.pushConstants(native_layout, TurnStage, 0, sizeof(push), &push);
+        const auto size = out[e];
+        cmd.setViewport(0, vk::Viewport{float(x), 0, float(size.width), float(size.height), 0, 1});
+        cmd.setScissor(0, vk::Rect2D{{x, 0}, size});
+        cmd.draw(3, 1, 0, 0);
+        x += static_cast<s32>(size.width);
     }
-    if (query_pool) {
-        for (u32 q = 3; q < 6; ++q) {
-            cmd.writeTimestamp2(S::eComputeShader, query_pool, q0 + q);
+    cmd.endRendering();
+    if (query_pool)
+        cmd.writeTimestamp2(S::eColorAttachmentOutput, query_pool, q0 + 3);
+
+    std::array<vk::ImageMemoryBarrier2, 4> finish{};
+    u32 count = 0;
+    if (borrowed) {
+        for (const auto image : source.borrowed) {
+            finish[count++] = Barrier(image, L::eShaderReadOnlyOptimal, L::eTransferSrcOptimal,
+                                      S::eFragmentShader, A::eShaderSampledRead, S::eAllCommands,
+                                      A::eMemoryRead | A::eMemoryWrite);
         }
     }
-    const vk::Image target = swapchain_images[image_index];
-    const std::array<vk::ImageMemoryBarrier2, 2> to_copy{
-        Barrier(eyes.image, L::eGeneral, L::eTransferSrcOptimal, S::eComputeShader,
-                A::eShaderStorageWrite, S::eCopy, A::eTransferRead),
-        Barrier(target, L::eUndefined, L::eTransferDstOptimal, S::eNone, A::eNone, S::eCopy,
-                A::eTransferWrite),
-    };
-    cmd.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = to_copy.data()});
-    const vk::ImageCopy region{
-        .srcSubresource = ColorLayers,
-        .srcOffset = {0, 0, 0},
-        .dstSubresource = ColorLayers,
-        .dstOffset = {0, 0, 0},
-        .extent = {static_cast<u32>(x), std::max(source.eye_size[0].height,
-                                                 source.eye_size[1].height), 1},
-    };
-    cmd.copyImage(eyes.image, L::eTransferSrcOptimal, target, L::eTransferDstOptimal, region);
-    // XR_KHR_vulkan_enable: released in COLOR_ATTACHMENT_OPTIMAL.
-    const vk::ImageMemoryBarrier2 to_release =
-        Barrier(target, L::eTransferDstOptimal, L::eColorAttachmentOptimal, S::eAllTransfer,
-                A::eTransferWrite, S::eColorAttachmentOutput, A::eColorAttachmentRead);
-    cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_release});
-    if (query_pool) {
-        cmd.writeTimestamp2(S::eBottomOfPipe, query_pool, q0 + 6);
+    if (!direct) {
+        finish[count++] = Barrier(eyes.image, L::eColorAttachmentOptimal, L::eTransferSrcOptimal,
+                                  S::eColorAttachmentOutput, A::eColorAttachmentWrite, S::eCopy,
+                                  A::eTransferRead);
+        finish[count++] = Barrier(output, L::eUndefined, L::eTransferDstOptimal, S::eNone, A::eNone,
+                                  S::eCopy, A::eTransferWrite);
+        finish[count - 2].subresourceRange.layerCount = layers;
+        finish[count - 1].subresourceRange.layerCount = layers;
     }
+    if (count)
+        cmd.pipelineBarrier2(
+            {.imageMemoryBarrierCount = count, .pImageMemoryBarriers = finish.data()});
+    if (!direct) {
+        auto subresource = ColorLayers;
+        subresource.layerCount = layers;
+        const vk::ImageCopy region{.srcSubresource = subresource,
+                                   .dstSubresource = subresource,
+                                   .extent = {extent.width, extent.height, 1}};
+        cmd.copyImage(eyes.image, L::eTransferSrcOptimal, output, L::eTransferDstOptimal, region);
+        // Both paths release the runtime image in COLOR_ATTACHMENT_OPTIMAL.
+        auto release =
+            Barrier(output, L::eTransferDstOptimal, L::eColorAttachmentOptimal, S::eAllTransfer,
+                    A::eTransferWrite, S::eColorAttachmentOutput, A::eColorAttachmentRead);
+        release.subresourceRange.layerCount = layers;
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &release});
+    }
+    if (query_pool)
+        cmd.writeTimestamp2(S::eBottomOfPipe, query_pool, q0 + 4);
     if (cmd.end() != vk::Result::eSuccess) {
         Disable("command buffer end");
         return false;
@@ -2310,7 +2696,19 @@ VrLateWarp::Stats VrLateWarp::TakeStats() {
         const char* v = std::getenv("VR_GPU_TIMING");
         return v != nullptr && *v != '\0' && *v != '0';
     }();
-    if (spans && stats.gpu_samples > 0) {
+    if (native_only_mode && stats.gpu_samples > 0) {
+        const auto t = std::exchange(turn_timings, TurnTimings{});
+        const double n = stats.gpu_samples, f = std::max(t.fresh, 1u);
+        LOG_INFO(Render_Vulkan,
+                 "VR native turn GPU {}x{} / {}x{}: fresh {} avg/max {:.3f}/{:.3f} ms, "
+                 "cached {} avg/max {:.3f}/{:.3f} ms, classify {:.3f} grow {:.3f} per fresh, "
+                 "rotate {:.3f} finish {:.3f} per warp, scratch {:.1f} MiB (excludes captures and XR)",
+                 stats.out[0].width, stats.out[0].height, stats.out[1].width, stats.out[1].height,
+                 t.fresh, t.fresh_ms / f, t.worst_fresh, t.cached,
+                 t.cached_ms / std::max(t.cached, 1u), t.worst_cached,
+                 t.classify_ms / f, t.grow_ms / f, t.rotate_ms / n, t.finish_ms / n,
+                 memory_bytes / 1048576.0);
+    } else if (spans && stats.gpu_samples > 0) {
         const double n = stats.gpu_samples;
         LOG_INFO(Render_Vulkan,
                  "VR late warp gpu: {} warps, per warp avg {:.3f} ms = classify {:.3f} (per "

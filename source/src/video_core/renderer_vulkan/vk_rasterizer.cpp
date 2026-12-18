@@ -1696,7 +1696,7 @@ struct Rasterizer::DrawPacket {
     static bool SlimDraw(PacketKind kind) {
         return kind != PacketKind::Dispatch && kind != PacketKind::DispatchIndirect;
     }
-    // Stage A, before both encode passes: what this packet carries beyond the rest. The camera
+    // Stage A, before encoding: what this packet carries beyond the rest. The camera
     // record is compared byte for byte with the one B holds (the last one sent).
     void SlimChoose() {
         send_compute = !SlimDraw(kind);
@@ -1706,38 +1706,39 @@ struct Rasterizer::DrawPacket {
     // into the pipe; the push's ticket.
     u64 PushSlim(DrawPipe& pipe) {
         SlimChoose();
-        // One encoding pass into a reserved slot (the size pass skipped); a larger packet, or
-        // the verify mode, takes the two passes below.
+        // Verification and per-part diagnostics need the original size pass. Otherwise
+        // the bounded writer measures even an oversized packet, so we can retry it directly.
         static const bool single_pass = [] {
             const char* value = std::getenv("FAST_CPU_SINGLE_PASS_PACKET");
             return !(value && value[0] == '0');
         }();
-        if (single_pass && !g_slim_packet_verify) {
+        size_t slim = 0;
+        size_t full = 0;
+        u64 ticket = 0;
+        if (single_pass && !g_slim_packet_verify && !g_slim_sizes) {
             constexpr u32 Reserve = 16u << 10;
-            const u64 ticket = pipe.PushEncodedUpTo(Reserve, [&](std::byte* destination,
-                                                                 size_t capacity) {
-                return EncodeSlim(destination, capacity);
+            ticket = pipe.PushEncodedUpTo(Reserve, [&](std::byte* destination, size_t capacity) {
+                slim = EncodeSlim(destination, capacity);
+                return slim;
             });
-            if (ticket != 0) {
-                if (send_camera)
-                    held_camera.Sent(camera);
-                return ticket;
-            }
+        } else {
+            slim = EncodeSlim();
         }
-        const size_t slim = EncodeSlim();
-        const size_t full_at =
-            g_slim_packet_verify ? Common::AlignUp(slim, FastRender::PacketAlignment) : slim;
-        const size_t full = g_slim_packet_verify ? Encode() : 0;
-        const auto total = static_cast<u32>(full_at + full);
-        const u64 ticket = pipe.PushEncoded(total, [&](std::byte* destination) {
-            const auto encoded = EncodeSlim(destination);
-            ASSERT(encoded == slim);
-            if (!g_slim_packet_verify)
-                return;
-            std::memset(destination + slim, 0, full_at - slim);
-            const auto encoded_full = Encode(destination + full_at);
-            ASSERT(encoded_full == full);
-        });
+        if (!ticket) {
+            const size_t full_at =
+                g_slim_packet_verify ? Common::AlignUp(slim, FastRender::PacketAlignment) : slim;
+            full = g_slim_packet_verify ? Encode() : 0;
+            const auto total = static_cast<u32>(full_at + full);
+            ticket = pipe.PushEncoded(total, [&](std::byte* destination) {
+                const auto encoded = EncodeSlim(destination);
+                ASSERT(encoded == slim);
+                if (!g_slim_packet_verify)
+                    return;
+                std::memset(destination + slim, 0, full_at - slim);
+                const auto encoded_full = Encode(destination + full_at);
+                ASSERT(encoded_full == full);
+            });
+        }
         if (send_camera)
             held_camera.Sent(camera);
         if constexpr (Common::Log::Enabled) {
@@ -3094,8 +3095,10 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
                              : c.flat ? static_cast<const void*>(packet.owned[c.input].flat.data())
                              : (source && source != guest) ? source
                                                           : nullptr;
-        const auto* floats =
-            reinterpret_cast<const float*>(cached && !ring_readback ? cached : target);
+        // MemorySource may point into a captured range at a byte offset.
+        const bool use_cached = !ring_readback && cached &&
+                                reinterpret_cast<uintptr_t>(cached) % alignof(float) == 0;
+        const auto* floats = reinterpret_cast<const float*>(use_cached ? cached : target);
         if (probe) {
             c.probe = true;
             c.left = {constant_ring->Handle(), offset, c.bytes};
@@ -7793,23 +7796,6 @@ bool Rasterizer::GameLampMapSkipped() {
     return skip;
 }
 
-// The game's shadow atlas: a square depth target of 2048..8192 (its side, 0 if not). Square by
-// its real size (the extent the game declared), not only by its allocation: the scene's own depth
-// is allocated padded (its pitch and height rounded up), and at a render height whose padding
-// meets its pitch (2240x2288 is allocated 2304x2304) it was taken for the atlas, so shadow hold
-// cleared only its top half (the near cascades' part) and suppressed its real clear: the bottom
-// half of the scene missing (2026-12-15).
-u32 ShadowAtlasSide(const AmdGpu::DepthBuffer& db, const AmdGpu::CbDbExtent& extent) {
-    if (!db.DepthValid())
-        return 0;
-    const u32 width = db.Pitch(), height = db.Height();
-    if (width < 2048 || width > 8192 || width != height)
-        return 0;
-    if (extent.Valid() && extent.width != extent.height)
-        return 0;
-    return width;
-}
-
 bool Rasterizer::ShadowCellSkipped(bool can_confine) {
     shadow_near_a = 0;
     if constexpr (Common::Log::Enabled) {
@@ -7822,7 +7808,7 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
             const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
             const auto& db = regs.depth_buffer;
             const u32 w = db.Pitch(), h = db.Height();
-            if (db.DepthValid() && w >= 2048 && w <= 8192 && w == h) {
+            if (db.DepthValid() && ShadowHold::IsAtlasSize(w, h, ScratchDraw::DepthExtent(liverpool))) {
                 struct Cell { u64 draws{}, clears{}; float half_w{}, half_h{}; u64 target{}; };
                 static std::array<Cell, 16> cells{};
                 static u64 total = 0;
@@ -7856,9 +7842,9 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
         ShadowHold::NoCell();
         const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
         const auto& db = regs.depth_buffer;
-        if (const u32 side = ShadowAtlasSide(db, ScratchDraw::DepthExtent(liverpool))) {
-            const u32 width = side, height = side;
-            {
+        if (db.DepthValid()) {
+            const u32 width = db.Pitch(), height = db.Height();
+            if (ShadowHold::IsAtlasSize(width, height, ScratchDraw::DepthExtent(liverpool))) {
                 const auto& hold_vp = regs.viewports[0];
                 const u32 hold_cell = u32(std::clamp(int(hold_vp.yoffset * 4.0f / height), 0, 3)) * 4u +
                                       u32(std::clamp(int(hold_vp.xoffset * 4.0f / width), 0, 3));
@@ -7897,8 +7883,11 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
     // viewport centre's cell of its 4x4 grid.
     const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
     const auto& db = regs.depth_buffer;
-    const u32 width = ShadowAtlasSide(db, ScratchDraw::DepthExtent(liverpool)), height = width;
-    if (width == 0) {
+    if (!db.DepthValid()) {
+        return false;
+    }
+    const u32 width = db.Pitch(), height = db.Height();
+    if (!ShadowHold::IsAtlasSize(width, height, ScratchDraw::DepthExtent(liverpool))) {
         return false;
     }
     const auto& vp = regs.viewports[0];
@@ -8316,9 +8305,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     if (DrawCensus::Enabled()) [[unlikely]] {
         // The shadow atlas cell as ShadowCellSkipped finds it (a square 2048..8192 depth target).
         int cell = -1;
-        if (const u32 side = ShadowAtlasSide(regs.depth_buffer, ScratchDraw::DepthExtent(liverpool))) {
-            const u32 w = side, h = side;
-            {
+        if (regs.depth_buffer.DepthValid()) {
+            const u32 w = regs.depth_buffer.Pitch(), h = regs.depth_buffer.Height();
+            if (ShadowHold::IsAtlasSize(w, h, ScratchDraw::DepthExtent(liverpool))) {
                 const auto& vp = regs.viewports[0];
                 cell = std::clamp(int(vp.yoffset * 4.0f / h), 0, 3) * 4 +
                        std::clamp(int(vp.xoffset * 4.0f / w), 0, 3);
@@ -8553,7 +8542,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         FastRender::BProfile::Scope b_extra{FastRender::BProfile::RecVrExtra};
         VrUiMaskReplay(pipeline, state, VrDrawCall::Of(issue));
     }
-    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow)) {
+    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow) ||
+        (!vr_warp && FlatLampUiSkip(pipeline, state))) {
         // Bit 54: no pass, pipeline or draw for a draw that cannot write memory.
         DebugState.IncDrawCall();
         if (vr_warp) {
@@ -9039,7 +9029,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             VrUiMaskReplay(pipeline, state, VrDrawCall::Of(issue));
         }
     }
-    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow)) {
+    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow) ||
+        (!vr_warp && FlatLampUiSkip(pipeline, state))) {
         // Bit 54: no pass, pipeline or draw; the argument buffers' barriers are already recorded.
         DebugState.IncDrawCall();
         if (vr_warp) {
@@ -10364,17 +10355,19 @@ bool Rasterizer::BindResourcesFull(const Pipeline* pipeline) {
     // Bit 53 (vk_dispatch_eye_overlap.h): such a draw also keeps the next game dispatch's middle
     // eye barrier; noted under native stereo whatever the bit, so the bit may flip at any time.
     const bool small_read_direct = FastRender::On(VideoCore::BufferCache::SmallReadDirect);
-    const bool note_eye_writes = NativeStereo::Enabled() && !pipeline->IsCompute();
+    const auto* stereo_pipeline = NativeStereo::Enabled() && !pipeline->IsCompute()
+                                      ? static_cast<const GraphicsPipeline*>(pipeline)
+                                      : nullptr;
     const auto& stage_writes = pipeline->Writes();
     const bool writes_memory =
-        (small_read_direct || note_eye_writes) && (stage_writes.dma || stage_writes.buffers);
+        (small_read_direct || stereo_pipeline) && (stage_writes.dma || stage_writes.buffers);
     buffer_cache.SetSmallReadDirect(small_read_direct && !writes_memory);
     // Bit 53 also needs a draw's storage image writes (bit 33 does not: they are not buffers). An
     // image bound both sampled and written takes TransitTexture's force_general path, whose
     // tracked access (ShaderRead | ColorAttachment*) has no write flag, so a later game dispatch
     // binding it the same way gets no transition barrier: only the middle eye barrier then orders
     // the draw's layer-1 accesses before the right dispatch.
-    if (note_eye_writes && !eye_unordered_writes && (writes_memory || stage_writes.images)) {
+    if (stereo_pipeline && !eye_unordered_writes && (writes_memory || stage_writes.images)) {
         eye_unordered_writes = true;
     }
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
@@ -10458,7 +10451,7 @@ bool Rasterizer::BindResourcesFull(const Pipeline* pipeline) {
                          resource_prepare_verified);
         }
         stage->PushUd(binding, push_data);
-        BindBuffers(*stage, binding, push_data);
+        BindBuffers(*stage, binding, stereo_pipeline);
         if (perf_stats) {
             // Statistics only: BindTextures' wall time by the bind memo's state (perf_bind_memo
             // A/B inside one launch; logged every 5 s in PerfRefresh).
@@ -11939,7 +11932,7 @@ struct CbMemoStats {
 } // namespace
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data) {
+                             const GraphicsPipeline* stereo_pipeline) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::Buffers};
     ScratchProfile::Cpu scratch_cpu(9, "Rasterizer::BindBuffers");
     buffer_bindings.clear();
@@ -12690,16 +12683,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // The final position comes from the hardware vertex stage, or from the geometry stage, which
     // may build it from what its export stage computed. Either may have read a paired camera:
     // the flags of all of them are combined, so neither the eye shift nor the remap is applied twice.
-    if (NativeStereo::Enabled() &&
+    if (stereo_pipeline &&
         (stage.hw_stage == Shader::HwStage::Vertex || stage.hw_stage == Shader::HwStage::Geometry ||
          stage.hw_stage == Shader::HwStage::Export)) {
+        const auto& inputs = stereo_pipeline->PositionFor(stage.hw_stage);
         u32 flags = 0;
-        if (stage.native_camera_buffers &&
-            (stage.native_camera_buffers & native_paired_buffers) == stage.native_camera_buffers)
+        if (inputs.camera && (inputs.camera & native_paired_buffers) == inputs.camera)
             flags |= Shader::PushData::NativeCameraPaired;
-        if (stage.native_projection_buffers &&
-            (stage.native_projection_buffers & native_projected_buffers) ==
-                stage.native_projection_buffers)
+        if (inputs.projection && (inputs.projection & native_projected_buffers) == inputs.projection)
             flags |= Shader::PushData::NativeProjectionPaired;
         push_data.vr_hud = float(u32(push_data.vr_hud) | flags);
     }
